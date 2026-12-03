@@ -172,7 +172,7 @@ PY
 
 ## 6. 初始化数据库并运行检查
 
-应用不会自动创建或升级表。首次部署和每次升级代码后，都必须执行：
+首次部署或升级包含数据库迁移的版本时，执行以下命令。
 
 ```bash
 cd /opt/tg-account-bot
@@ -367,15 +367,16 @@ pg_restore --list /opt/tg-account-bot/data/backups/manual.dump
 
 ## 12. 升级
 
-先备份数据库和 `.env`，再执行：
+现有组织版更新到本次跨语言验证码识别和连接修复时，复制执行 [README 的快速更新命令](README.md#快速更新代码)。
+
+跨多个版本升级或涉及依赖和数据库迁移时，先备份数据库和 `.env`，再复制执行整段命令。此处使用部署默认路径和 `openhomek/tgmag` 的 `main` 分支。
 
 ```bash
-cd /opt/tg-account-bot
-sudo -u tg-account-bot git pull --ff-only
-sudo -u tg-account-bot .venv/bin/python -m pip install -r requirements.txt
-sudo -u tg-account-bot .venv/bin/alembic upgrade head
-sudo -u tg-account-bot .venv/bin/python -m pytest -q
-sudo systemctl restart tg-account-bot
+cd /opt/tg-account-bot && \
+sudo -u tg-account-bot git pull --ff-only origin main && \
+sudo -u tg-account-bot .venv/bin/python -m pip install -r requirements.txt && \
+sudo -u tg-account-bot .venv/bin/alembic upgrade head && \
+sudo systemctl restart tg-account-bot && \
 sudo systemctl status tg-account-bot --no-pager
 ```
 
