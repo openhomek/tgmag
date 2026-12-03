@@ -37,7 +37,7 @@
 ### 1. 克隆仓库并安装依赖
 
 ```bash
-git clone https://github.com/openhomek/tgmag.git
+git clone --branch feature/cloudflare-temp-mail-webhook --single-branch https://github.com/openhomek/tgmag.git
 cd tgmag
 ./ops/install_debian12.sh
 cp .env.example .env
@@ -132,6 +132,8 @@ LOGIN_EMAIL_POLL_TIMEOUT_SECONDS=300
 只使用其中一种后端时，可以省略另一种后端的凭据。未配置 `LOGIN_EMAIL_DOMAIN_BACKENDS` 时，程序为兼容旧部署按以下顺序选择默认值：配置了 Webhook secret 就使用 `cloudflare`，否则使用 `gmail`。合并升级后建议显式填写映射，并在 Telegram Bot 中核对每个域名。
 
 每个 TG 账号都可以在 Mini App 的“登录邮箱保护”中单独填写等待时长，单位为整数小时，允许 `0–720`。默认值为 `0`，即收到有效的 777000 登录提醒后立即换绑；大于 `0` 时，在固定窗口内只转发并累计提醒，到期换绑一次。修改只影响之后的新窗口，不改变已经开始的窗口。
+
+官方账号 777000 的登录验证码按正文格式识别，支持符合该格式的不同语言通知。Mini App 的手动换绑和自动保护共用验证码等待状态。Bot 管理操作在私聊中执行。
 
 不使用登录邮箱保护时：
 
@@ -962,57 +964,18 @@ sudo systemctl status tg-account-bot --no-pager
 
 ## 更新代码并快速重启
 
-### 推荐：完整安全更新
+### 快速更新代码
 
-代码、依赖或数据库迁移可能发生变化时，使用下面这组命令：
+按默认路径部署并使用 `feature/cloudflare-temp-mail-webhook` 分支的实例，复制执行整段命令即可。自定义部署请替换目录。
 
 ```bash
 cd /opt/tg-account-bot && \
-sudo -u tg-account-bot git pull --ff-only && \
-sudo -u tg-account-bot .venv/bin/python -m pip install -r requirements.txt && \
-sudo -u tg-account-bot .venv/bin/alembic upgrade head && \
+sudo -u tg-account-bot git pull --ff-only origin feature/cloudflare-temp-mail-webhook && \
 sudo systemctl restart tg-account-bot && \
 sudo systemctl status tg-account-bot --no-pager
 ```
 
-这组命令会依次完成：
-
-1. 拉取 GitHub 最新代码；
-2. 同步 Python 依赖；
-3. 执行数据库迁移；
-4. 重启 Bot；
-5. 检查服务状态。
-
-### 快速：仅更新普通代码
-
-确认本次更新没有修改 `requirements.txt`，也没有新增数据库迁移时，可以使用：
-
-```bash
-cd /opt/tg-account-bot && \
-sudo -u tg-account-bot git pull --ff-only && \
-sudo systemctl restart tg-account-bot && \
-sudo systemctl status tg-account-bot --no-pager
-```
-
-### 只修改了 `.env`
-
-保存 `.env` 后重启服务即可：
-
-```bash
-sudo systemctl restart tg-account-bot
-sudo systemctl status tg-account-bot --no-pager
-```
-
-### 实时查看启动日志
-
-```bash
-sudo journalctl -u tg-account-bot -f
-```
-
-按 `Ctrl+C` 退出日志查看，不会停止 Bot。
-
-> [!NOTE]
-> `git pull --ff-only` 会在服务器代码存在冲突或本地提交时停止，而不会自动覆盖修改，适合生产服务器使用。生产环境不建议直接手工修改仓库内的代码。
+跨多个版本升级或涉及依赖、数据库变更时，见 [完整升级](DEPLOY.md#12-升级)。
 
 ## 常用运维命令
 

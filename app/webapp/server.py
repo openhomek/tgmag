@@ -36,7 +36,6 @@ from app.db.models import (
     AllowedTarget,
     Job,
     JobItem,
-    LoginEmailProtectionEvent,
     PrivacySettings,
     RateLimit,
     ServiceMessage,
@@ -46,14 +45,15 @@ from app.db.models import (
 )
 from app.services.account_deletion import delete_account_records
 from app.services.audit import audit
-from app.services.crypto import decrypt_text, encrypt_text
+from app.services.crypto import decrypt_text
 from app.services.jobs import add_job_item, create_job, finish_job
 from app.services.login_email_protection import (
     EMAIL_BACKEND_CLOUDFLARE,
+    LoginEmailChangeInProgress,
     format_wait_deadline,
     get_domain_backends,
-    login_email_wait_remaining,
     parse_login_email_window_hours,
+    validate_login_email_address,
 )
 from app.services.pagination import ACCOUNT_PAGE_SIZE, account_page_window
 from app.services.qr_code import login_qr_png
@@ -1319,52 +1319,20 @@ async def api_account_twofa(request: web.Request) -> web.Response:
 
 async def api_account_login_email(request: web.Request) -> web.Response:
     user = await authenticated(request)
-    sessionmaker = request.app["sessionmaker"]
     client_pool: ClientPool = request.app["client_pool"]
+    protector = client_pool.login_email_protector
     account_id = int(request.match_info["account_id"])
     data = await request.json()
     action = str(data.get("action") or "").strip()
-    client = await client_pool.get_client(account_id)
+    pending = request.app["pending_login_email"]
+    pending_key = account_flow_key(user.id, account_id)
     if action == "send":
-        email = str(data.get("email") or "").strip()
-        if "@" not in email:
-            raise web.HTTPBadRequest(text="valid email required")
-        pending_key = account_flow_key(user.id, account_id)
-        pending = request.app["pending_login_email"].get(pending_key)
-        if isinstance(pending, dict):
-            elapsed = time.time() - float(pending.get("requested_at") or 0)
-            remaining = settings.login_email_poll_timeout_seconds - elapsed
-            if remaining > 0:
-                raise web.HTTPConflict(
-                    text=(
-                        "该账号已发送换绑验证码，"
-                        f"请等待至 {format_wait_deadline(remaining)}；本次未重复发码"
-                    )
-                )
-            request.app["pending_login_email"].pop(pending_key, None)
-        async with sessionmaker() as session:
-            automatic_flow = await session.scalar(
-                select(LoginEmailProtectionEvent)
-                .where(
-                    LoginEmailProtectionEvent.account_id == account_id,
-                    LoginEmailProtectionEvent.status.in_({"requesting", "waiting_email"}),
-                )
-                .limit(1)
-            )
-        if automatic_flow is not None or client_pool.login_email_protector.has_change_in_progress(
-            account_id
-        ):
-            remaining = login_email_wait_remaining(
-                automatic_flow.email_requested_at if automatic_flow is not None else None
-            )
-            raise web.HTTPConflict(
-                text=(
-                    "该账号的换绑验证码正在等待邮件，"
-                    f"请等待至 {format_wait_deadline(remaining)}；本次未重复发码"
-                )
-            )
+        email = validate_login_email_address(str(data.get("email") or ""))
         try:
-            sent = await account_ops.send_login_email_code(client, email)
+            client = await client_pool.get_client(account_id)
+            sent, deadline = await protector.request_manual_change(account_id, email, client)
+        except LoginEmailChangeInProgress as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
         except FloodWaitError as exc:
             raise web.HTTPTooManyRequests(
                 text=(
@@ -1378,9 +1346,10 @@ async def api_account_login_email(request: web.Request) -> web.Response:
             ) from exc
         except Exception as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
-        request.app["pending_login_email"][pending_key] = {
+        pending[pending_key] = {
             "email": email,
-            "requested_at": time.time(),
+            "deadline": deadline,
+            "code_length": int(sent["length"]),
         }
         wait_minutes = max(1, settings.login_email_poll_timeout_seconds // 60)
         return web.json_response(
@@ -1392,42 +1361,28 @@ async def api_account_login_email(request: web.Request) -> web.Response:
             }
         )
     if action == "confirm":
+        change = pending.get(pending_key)
+        if change is None or change["deadline"] <= datetime.now(UTC):
+            pending.pop(pending_key, None)
+            raise web.HTTPConflict(text="本次换绑流程已失效，请重新发送验证码。")
         code = str(data.get("code") or "").strip()
-        pending_key = account_flow_key(user.id, account_id)
-        pending = request.app["pending_login_email"].pop(pending_key, None)
-        email = pending.get("email") if isinstance(pending, dict) else pending
         try:
-            await account_ops.confirm_login_email(client, code)
-        except Exception as exc:
-            if email:
-                request.app["pending_login_email"][pending_key] = pending
-            if isinstance(exc, FloodWaitError):
-                raise web.HTTPTooManyRequests(
-                    text=(
-                        "Telegram 限制尝试次数，"
-                        f"请在 {format_wait_deadline(exc.seconds)} 后再试"
-                    )
-                ) from exc
-            if isinstance(exc, FloodError):
-                raise web.HTTPTooManyRequests(text="Telegram 限制尝试次数，请稍后再试") from exc
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-        async with sessionmaker() as session:
-            admin = await session.scalar(select(Admin).where(Admin.telegram_user_id == user.id))
-            security = await session.get(AccountSecurity, account_id)
-            if security is None:
-                security = AccountSecurity(account_id=account_id, has_2fa=False)
-                session.add(security)
-            if email:
-                security.login_email_encrypted = encrypt_text(email)
-            await audit(
-                session,
-                admin,
-                "webapp_login_email_confirm",
-                "account",
-                str(account_id),
-                {"email": email},
+            client = await client_pool.get_client(account_id)
+            await protector.confirm_manual_change(
+                account_id, change["email"], code, change["code_length"], change["deadline"], client,
+                admin_user_id=user.id,
+                audit_action="webapp_login_email_confirm",
             )
-            await session.commit()
+        except FloodWaitError as exc:
+            raise web.HTTPTooManyRequests(
+                text=f"Telegram 限制尝试次数，请在 {format_wait_deadline(exc.seconds)} 后再试"
+            ) from exc
+        except FloodError as exc:
+            raise web.HTTPTooManyRequests(text="Telegram 限制尝试次数，请稍后再试") from exc
+        except Exception as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        if pending.get(pending_key) is change:
+            pending.pop(pending_key, None)
         return web.json_response({"ok": True, "message": "登录邮箱已确认"})
     raise web.HTTPBadRequest(text="unsupported login email action")
 

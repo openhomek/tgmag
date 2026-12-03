@@ -46,7 +46,7 @@ sudo useradd --system --user-group \
 如果该用户已存在，可跳过 `useradd`。克隆项目并设置权限：
 
 ```bash
-sudo git clone https://github.com/openhomek/tgmag.git /opt/tg-account-bot
+sudo git clone --branch feature/cloudflare-temp-mail-webhook --single-branch https://github.com/openhomek/tgmag.git /opt/tg-account-bot
 sudo chown -R tg-account-bot:tg-account-bot /opt/tg-account-bot
 cd /opt/tg-account-bot
 ```
@@ -172,7 +172,7 @@ PY
 
 ## 6. 初始化数据库并运行检查
 
-应用不会自动创建或升级表。首次部署和每次升级代码后，都必须执行：
+首次部署或升级包含数据库迁移的版本时，执行以下命令。
 
 ```bash
 cd /opt/tg-account-bot
@@ -367,19 +367,18 @@ pg_restore --list /opt/tg-account-bot/data/backups/manual.dump
 
 ## 12. 升级
 
-先备份数据库和 `.env`，再执行：
+普通代码更新见 [快速更新命令](README.md#快速更新代码)。
+
+跨多个版本升级或涉及依赖、数据库变更时，先备份数据库和 `.env`，再执行整段命令。
 
 ```bash
-cd /opt/tg-account-bot
-sudo -u tg-account-bot git pull --ff-only
-sudo -u tg-account-bot .venv/bin/python -m pip install -r requirements.txt
-sudo -u tg-account-bot .venv/bin/alembic upgrade head
-sudo -u tg-account-bot .venv/bin/python -m pytest -q
-sudo systemctl restart tg-account-bot
+cd /opt/tg-account-bot && \
+sudo -u tg-account-bot git pull --ff-only origin feature/cloudflare-temp-mail-webhook && \
+sudo -u tg-account-bot .venv/bin/python -m pip install -r requirements.txt && \
+sudo -u tg-account-bot .venv/bin/alembic upgrade head && \
+sudo systemctl restart tg-account-bot && \
 sudo systemctl status tg-account-bot --no-pager
 ```
-
-如果新版本迁移失败，不要反复重启服务。保留日志、当前代码版本和迁移输出，再决定修复或从升级前备份恢复。
 
 ## 13. 常见故障
 
