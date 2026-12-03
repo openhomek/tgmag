@@ -973,11 +973,12 @@ sudo systemctl status tg-account-bot --no-pager
 ```bash
 cd /opt/tg-account-bot && \
 sudo -u tg-account-bot git pull --ff-only origin main && \
+sudo -u tg-account-bot .venv/bin/python -m pip install -r requirements.txt && \
 sudo systemctl restart tg-account-bot && \
 sudo systemctl status tg-account-bot --no-pager
 ```
 
-跨多个版本升级或涉及依赖、数据库变更时，见 [完整升级](DEPLOY.md#12-升级)。
+跨多个版本升级或涉及数据库变更时，见 [完整升级](DEPLOY.md#12-升级)。
 
 ## 常用运维命令
 
