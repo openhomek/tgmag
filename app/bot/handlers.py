@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import io
-import re
 import shlex
 import tempfile
 import urllib.request
 import uuid
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
 
 from aiogram import Bot, F, Router
@@ -92,7 +91,7 @@ from app.db.models import (
 from app.services.account_deletion import delete_account_records
 from app.services.audit import audit
 from app.services.backups import create_database_backup_async
-from app.services.crypto import decrypt_text, encrypt_text
+from app.services.crypto import decrypt_text
 from app.services.jobs import add_job_item, create_job, finish_job
 from app.services.login_email_protection import (
     EMAIL_BACKEND_CLOUDFLARE,
@@ -110,6 +109,7 @@ from app.services.login_email_protection import (
     set_domain_backend,
     set_selected_domain,
     set_whitelisted,
+    validate_login_email_address,
 )
 from app.services.pagination import ACCOUNT_PAGE_SIZE, account_page_window
 from app.services.qr_code import login_qr_png
@@ -2156,35 +2156,21 @@ async def login_email_configure(
 @router.message(LoginEmailEditFlow.email)
 async def login_email_edit_address(
     message: Message, state: FSMContext,
-    sessionmaker: async_sessionmaker[AsyncSession], client_pool: ClientPool,
+    client_pool: ClientPool,
 ) -> None:
-    email = (message.text or "").strip()
-    if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
-        await ask_with_cancel(message, "邮箱地址格式无效，请重新输入。", "name@example.com")
+    try:
+        email = validate_login_email_address(message.text or "")
+    except ValueError as exc:
+        await ask_with_cancel(message, str(exc), "name@example.com")
         return
     data = await state.get_data()
     account_id = int(data["account_id"])
     protector = client_pool.login_email_protector
     try:
         client = await client_pool.get_client(account_id)
-        if protector.has_change_in_progress(account_id):
-            raise ValueError("该账号正在换绑或等待验证码，请先完成现有流程，或等待验证码过期。")
-        lock = protector._change_locks.setdefault(account_id, asyncio.Lock())
-        async with lock:
-            async with sessionmaker() as session:
-                active = await session.scalar(select(LoginEmailProtectionEvent.id).where(
-                    LoginEmailProtectionEvent.account_id == account_id,
-                    LoginEmailProtectionEvent.status.in_({"requesting", "waiting_email"}),
-                ).limit(1))
-            if active is not None:
-                raise ValueError("该账号正在自动换绑，请稍后再试。")
-            sent = await account_ops.send_login_email_code(client, email)
-            deadline = datetime.now(timezone.utc) + timedelta(
-                seconds=settings.login_email_poll_timeout_seconds
-            )
-            protector.manual_email_waits[account_id] = deadline
-            await state.update_data(email=email, deadline=deadline.isoformat(), code_length=sent["length"])
-            await state.set_state(LoginEmailEditFlow.code)
+        sent, deadline = await protector.request_manual_change(account_id, email, client)
+        await state.update_data(email=email, deadline=deadline.isoformat(), code_length=sent["length"])
+        await state.set_state(LoginEmailEditFlow.code)
     except Exception as exc:
         await message.answer(f"登录邮箱发码失败：{protector._friendly_failure_reason(exc)}",
                              reply_markup=account_actions_panel(account_id))
@@ -2195,7 +2181,7 @@ async def login_email_edit_address(
 @router.message(LoginEmailEditFlow.code)
 async def login_email_edit_code(
     message: Message, state: FSMContext,
-    sessionmaker: async_sessionmaker[AsyncSession], client_pool: ClientPool,
+    client_pool: ClientPool,
 ) -> None:
     data = await state.get_data()
     account_id = int(data["account_id"])
@@ -2205,29 +2191,15 @@ async def login_email_edit_code(
         await message.answer("本次验证码等待已过期，请重新配置登录邮箱。", reply_markup=account_actions_panel(account_id))
         return
     code = (message.text or "").strip()
-    if not code.isascii() or not code.isdigit() or len(code) != int(data["code_length"]):
-        await ask_with_cancel(message, "验证码格式不正确，请重新输入邮件中的验证码。", "邮箱验证码")
-        return
+    await delete_sensitive_input(message)
     protector = client_pool.login_email_protector
     try:
         client = await client_pool.get_client(account_id)
-        async with protector._change_locks.setdefault(account_id, asyncio.Lock()):
-            if protector.manual_email_waits.get(account_id) != deadline:
-                raise ValueError("本次换绑流程已失效，请重新配置。")
-            result = await account_ops.confirm_login_email(client, code)
-            confirmed_email = str(getattr(result, "email", "") or "")
-            if confirmed_email.lower() != data["email"].lower():
-                raise ValueError("Telegram 返回的邮箱与本次目标邮箱不一致，请刷新账号详情。")
-            async with sessionmaker() as session:
-                security = await session.get(AccountSecurity, account_id)
-                if security is None:
-                    security = AccountSecurity(account_id=account_id, has_2fa=False)
-                    session.add(security)
-                security.login_email_encrypted = encrypt_text(confirmed_email)
-                admin = await session.scalar(select(Admin).where(Admin.telegram_user_id == message.from_user.id))
-                await audit(session, admin, "bot_login_email_confirm", "account", str(account_id))
-                await session.commit()
-            protector.manual_email_waits.pop(account_id, None)
+        confirmed_email = await protector.confirm_manual_change(
+            account_id, data["email"], code, int(data["code_length"]), deadline, client,
+            admin_user_id=message.from_user.id,
+            audit_action="bot_login_email_confirm",
+        )
     except Exception as exc:
         await ask_with_cancel(message, f"登录邮箱确认失败：{protector._friendly_failure_reason(exc)}\n可重新输入验证码。", "邮箱验证码")
         return

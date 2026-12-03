@@ -80,9 +80,42 @@ def test_login_code_alert_matches_supported_777000_wording() -> None:
     assert is_login_code_alert("登录验证码：97588。请勿将验证码告诉任何人。")
     assert is_login_code_alert("Код для входа: 97588. Никому не сообщайте этот код.")
     assert is_login_code_alert("Código de inicio de sesión: 97588")
+    assert is_login_code_alert("Inlogcode: 97588. Geef deze code aan niemand!")
+    assert is_login_code_alert("Login-code: 97588.")
+    assert is_login_code_alert("Login‑code: \u200e９７５８８.")
     assert not is_login_code_alert("Your code is: 853353. Use it to verify your email for Login.")
     assert not is_login_code_alert("Login code requested, but the numeric code is absent.")
+    assert not is_login_code_alert("Inlogcode aangevraagd.")
     assert not is_login_code_alert("Two-Step Verification settings changed on 05/08/2026.")
+
+
+@pytest.mark.parametrize("text", [
+    "Κωδικός σύνδεσης: 97588. Μην κοινοποιήσετε τον κωδικό.",
+    "Код входу: 975-881. Не повідомляйте цей код.",
+    "รหัสสำหรับลงชื่อเข้าใช้: ๙๗๕๘๘๐๐. อย่านำรหัสนี้ไปเปิดเผย",
+    "הקוד לכניסה: \u200f97588.",
+    "আপনার সাইন-ইন নম্বর\n৯৭৫৮৮।",
+    "登入驗證碼９７５８８。請勿提供給任何人。",
+    "確認番号: 975‑88。誰にも教えないでください。",
+])
+def test_verified_service_message_recognizes_codes_without_a_language_dictionary(text: str) -> None:
+    assert not is_login_code_alert(text)
+    assert login_email_protection.is_login_email_protection_alert(text)
+    assert not login_email_protection.is_login_email_protection_alert(text, plain_text=False)
+
+
+@pytest.mark.parametrize("text", [
+    "Two-Step Verification settings changed. Dear user97588, please check your account.",
+    "New passkey added. Dear user, please check.\nDevice: Telegram iOS (97588).",
+    "Incomplete login attempt.\nDevice: Xiaomi123456C, SDK 26.",
+    "Record ABC97588.",
+    "ID: 97588000.",
+    "日期：2026-12-02。",
+    "Téléphone : +97588.",
+    "More information: https://example.com/97588.",
+])
+def test_numeric_service_notices_do_not_trigger_protection(text: str) -> None:
+    assert not login_email_protection.is_login_email_protection_alert(text)
 
 
 def test_telegram_email_parser_correlates_sender_recipient_purpose_and_code() -> None:
@@ -421,11 +454,9 @@ def test_expired_window_immediately_runs_one_change() -> None:
         def __call__(self):
             return Session()
 
-    protector = LoginEmailProtector.__new__(LoginEmailProtector)
-    protector.sessionmaker = Sessionmaker()
-    protector._window_waiters = {}
-    protector._account_locks = {}
-    protector._change_locks = {}
+    client = object()
+    get_client = AsyncMock(return_value=client)
+    protector = LoginEmailProtector(Sessionmaker(), SimpleNamespace(), get_client=get_client)
     protector._prepare_window_change = AsyncMock(
         return_value=(4, "alias@mail.example.com", "mail.example.com")
     )
@@ -435,10 +466,9 @@ def test_expired_window_immediately_runs_one_change() -> None:
         assert protector._change_locks[4].locked() is True
 
     protector._execute_change = AsyncMock(side_effect=execute_change)
-    client = object()
+    asyncio.run(protector.wait_for_window(91, object()))
 
-    asyncio.run(protector.wait_for_window(91, client))
-
+    get_client.assert_awaited_once_with(4)
     protector._prepare_window_change.assert_awaited_once_with(91)
     protector._execute_change.assert_awaited_once_with(
         91,
@@ -518,7 +548,14 @@ def test_email_timeout_sends_one_code_request_and_never_auto_retries(monkeypatch
     protector._window_summary = AsyncMock(return_value="summary")
     protector._set_event_status = AsyncMock()
     protector._notify = AsyncMock()
-    send_code = AsyncMock(return_value={"length": 6})
+    delivery_times = []
+
+    async def send_and_deliver(client, address):
+        delivery_times.append(datetime.now(UTC))
+        await asyncio.sleep(0.001)
+        return {"length": 6}
+
+    send_code = AsyncMock(side_effect=send_and_deliver)
     monkeypatch.setattr(login_email_protection.account_ops, "send_login_email_code", send_code)
     monkeypatch.setattr(settings, "login_email_poll_timeout_seconds", 300)
 
@@ -534,6 +571,7 @@ def test_email_timeout_sends_one_code_request_and_never_auto_retries(monkeypatch
 
     send_code.assert_awaited_once()
     protector.reader.wait_for_code.assert_awaited_once()
+    assert protector.reader.wait_for_code.await_args.args[1] <= delivery_times[0]
     assert protector._set_event_status.await_count == 2
     assert "5 分钟内未收到" in protector._notify.await_args.args[0]
 

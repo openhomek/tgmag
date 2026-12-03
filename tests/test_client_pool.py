@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 from app.config import settings
 from app.services.login_email_protection import LoginEmailWindowNotice
+from app.tg import client_pool
 from app.tg.client_pool import ClientPool
 
 
@@ -186,12 +187,12 @@ def test_alert_during_immediate_change_is_merged_without_duplicate_request() -> 
     assert "不会重复换绑或重复发码" in text
 
 
-def test_only_login_alerts_after_active_session_are_protected() -> None:
+@pytest.mark.parametrize("text", ["登录验证码：97588。", "Inlogcode: 97588.", "Κωδικός σύνδεσης: 97588."])
+def test_only_login_alerts_after_active_session_are_protected(text) -> None:
     baseline = datetime.now(UTC)
     session = FakeSession(baseline)
     pool = ClientPool.__new__(ClientPool)
     pool.sessionmaker = FakeSessionmaker(session)
-    text = "登录验证码：97588。请勿将验证码告诉任何人。"
 
     assert (
         asyncio.run(pool._is_post_session_login_alert(8, text, baseline - timedelta(seconds=1)))
@@ -202,16 +203,31 @@ def test_only_login_alerts_after_active_session_are_protected() -> None:
         asyncio.run(pool._is_post_session_login_alert(8, text, baseline + timedelta(seconds=1)))
         is True
     )
+    assert not asyncio.run(
+        pool._is_post_session_login_alert(
+            8, text, baseline + timedelta(seconds=1), plain_text=False
+        )
+    )
 
 
 def test_reconnect_catches_up_only_fresh_login_alerts(monkeypatch) -> None:
     monkeypatch.setattr(settings, "login_email_protection_enabled", True)
     monkeypatch.setattr(settings, "login_email_catchup_seconds", 180)
     now = datetime.now(UTC)
-    fresh = SimpleNamespace(id=3, message="登录验证码：97588", date=now - timedelta(seconds=30))
-    old = SimpleNamespace(id=2, message="Login code: 12345", date=now - timedelta(minutes=10))
-    unrelated = SimpleNamespace(id=1, message="Two-Step Verification changed", date=now)
-    client = SimpleNamespace(get_messages=AsyncMock(return_value=[fresh, old, unrelated]))
+    def service_message(id, message, date, **overrides):
+        fields = dict(out=False, sender_id=777000, media=None, fwd_from=None)
+        return SimpleNamespace(id=id, message=message, date=date, **(fields | overrides))
+
+    fresh = service_message(3, "Κωδικός σύνδεσης: 97588.", now - timedelta(seconds=30))
+    old = service_message(2, "Login-code: 12345", now - timedelta(minutes=10))
+    unrelated = service_message(1, "Two-Step Verification changed", now)
+    outgoing = service_message(4, "Κωδικός σύνδεσης: 97588.", now, out=True)
+    caption = service_message(5, "Κωδικός σύνδεσης: 97588.", now, media=object())
+    forwarded = service_message(6, "Κωδικός σύνδεσης: 97588.", now, fwd_from=object())
+    different_sender = service_message(7, "Κωδικός σύνδεσης: 97588.", now, sender_id=444000)
+    client = SimpleNamespace(get_messages=AsyncMock(return_value=[
+        different_sender, forwarded, caption, outgoing, fresh, old, unrelated,
+    ]))
     pool = ClientPool.__new__(ClientPool)
     pool.monitor_enabled = True
     pool._ingest_service_message = AsyncMock()
@@ -251,6 +267,31 @@ def test_connected_account_ids_excludes_disconnected_clients() -> None:
         2: SimpleNamespace(is_connected=lambda: False),
     }
     assert pool.connected_account_ids == {1}
+
+
+@pytest.mark.parametrize("rotation", [False, True])
+def test_monitor_replaces_an_unresponsive_or_rotated_client(monkeypatch, rotation) -> None:
+    old_client = AsyncMock(side_effect=TimeoutError)
+    old_client.is_connected = lambda: True
+    new_client = SimpleNamespace(
+        connect=AsyncMock(),
+        get_me=AsyncMock(return_value=object()),
+        add_event_handler=lambda *args: None,
+    )
+    active_session = SimpleNamespace(id=2 if rotation else 1, session_encrypted="encrypted")
+    pool = ClientPool(FakeSessionmaker(FakeSession(active_session)), SimpleNamespace())
+    pool.clients[4] = old_client
+    pool._client_session_ids[4] = 1
+    pool.catch_up_recent_login_alerts = AsyncMock()
+    monkeypatch.setattr(client_pool, "decrypt_text", lambda value: "")
+    monkeypatch.setattr(client_pool, "TelegramClient", lambda *args: new_client)
+
+    assert asyncio.run(pool.get_client(4, probe=True)) is new_client
+    old_client.disconnect.assert_awaited_once()
+    new_client.connect.assert_awaited_once()
+    pool.catch_up_recent_login_alerts.assert_awaited_once_with(4, new_client)
+    assert pool._client_session_ids == {4: active_session.id}
+    assert old_client.await_count == (0 if rotation else 1)
 
 
 def test_monitor_runtime_state_requires_a_live_task() -> None:

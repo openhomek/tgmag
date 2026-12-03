@@ -10,8 +10,8 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from telethon import TelegramClient, events
-from telethon.errors import AuthKeyDuplicatedError
+from telethon import TelegramClient, events, functions, types
+from telethon.errors import AuthKeyDuplicatedError, UnauthorizedError
 from telethon.sessions import StringSession
 
 from app.config import settings
@@ -25,6 +25,16 @@ from app.services.login_email_protection import (
 
 logger = logging.getLogger(__name__)
 REALTIME_SERVICE_SOURCE_IDS = {777000}
+CONNECT_TIMEOUT_SECONDS = 20
+PROBE_TIMEOUT_SECONDS = 10
+MONITOR_CONNECTION_LIMIT = 4
+
+
+def is_plain_service_text(message: types.Message) -> bool:
+    return message.fwd_from is None and (
+        message.media is None
+        or isinstance(message.media, (types.MessageMediaEmpty, types.MessageMediaWebPage))
+    )
 
 
 class ClientPool:
@@ -32,10 +42,13 @@ class ClientPool:
         self.sessionmaker = sessionmaker
         self.bot = bot
         self.clients: dict[int, TelegramClient] = {}
-        self._lock = asyncio.Lock()
+        self._client_session_ids: dict[int, int] = {}
+        self._client_locks: dict[int, asyncio.Lock] = {}
         self.monitor_enabled = True
         self._monitor_task: asyncio.Task[None] | None = None
-        self.login_email_protector = LoginEmailProtector(sessionmaker, bot)
+        self.login_email_protector = LoginEmailProtector(
+            sessionmaker, bot, get_client=self.get_client
+        )
         self._protection_tasks: set[asyncio.Task[None]] = set()
         self._deleting_account_ids: set[int] = set()
         self._service_message_locks: dict[int, asyncio.Lock] = {}
@@ -129,12 +142,12 @@ class ClientPool:
             if not self.monitor_enabled:
                 break
             try:
-                await self.connect_all_active()
+                await self.connect_all_active(probe=True)
                 await self.restore_pending_protection_windows()
             except Exception:
                 logger.exception("Periodic Telegram client reconnect failed")
 
-    async def connect_all_active(self) -> None:
+    async def connect_all_active(self, *, probe: bool = False) -> None:
         async with self.sessionmaker() as session:
             rows = await session.scalars(
                 select(TgSession.account_id)
@@ -142,19 +155,20 @@ class ClientPool:
                 .order_by(TgSession.account_id)
             )
             account_ids = list(rows.all())
-        for account_id in account_ids:
-            try:
-                await self.get_client(account_id)
-            except Exception:
-                logger.exception("Failed to connect account %s", account_id)
+        slots = asyncio.Semaphore(MONITOR_CONNECTION_LIMIT)
+
+        async def connect(account_id: int) -> None:
+            async with slots:
+                try:
+                    await self.get_client(account_id, probe=probe)
+                except Exception:
+                    logger.exception("Failed to connect account %s", account_id)
+
+        await asyncio.gather(*(connect(account_id) for account_id in account_ids))
 
     async def disconnect_all(self) -> None:
-        for account_id, client in list(self.clients.items()):
-            try:
-                await client.disconnect()
-            except Exception:
-                logger.exception("Failed to disconnect account %s", account_id)
-        self.clients.clear()
+        for account_id in list(self.clients):
+            await self.drop(account_id)
 
     async def check_login_email_health(self) -> bool:
         """Validate all email backends used by configured domains."""
@@ -185,16 +199,25 @@ class ClientPool:
             )
 
     async def drop(self, account_id: int) -> None:
+        async with self._client_locks.setdefault(account_id, asyncio.Lock()):
+            await self._drop_client(account_id)
+
+    async def _drop_client(self, account_id: int) -> None:
         client = self.clients.pop(account_id, None)
+        self._client_session_ids.pop(account_id, None)
         if client:
-            try:
-                await client.disconnect()
-            except Exception:
-                logger.exception("Failed to disconnect dropped account %s", account_id)
+            await self._disconnect_client(account_id, client)
+
+    @staticmethod
+    async def _disconnect_client(account_id: int, client: TelegramClient) -> None:
+        try:
+            await client.disconnect()
+        except Exception:
+            logger.exception("Failed to disconnect account %s", account_id)
 
     async def begin_account_deletion(self, account_id: int) -> None:
         """Fence an account from reconnects, cancel its workers, then disconnect it."""
-        async with self._lock:
+        async with self._client_locks.setdefault(account_id, asyncio.Lock()):
             if account_id in self._deleting_account_ids:
                 raise ValueError("账号正在删除，请勿重复操作")
             self._deleting_account_ids.add(account_id)
@@ -222,13 +245,12 @@ class ClientPool:
             await self.login_email_protector.cancel_account_tasks(account_id, event_ids)
             self._service_message_locks.pop(account_id, None)
             await self.drop(account_id)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await self.end_account_deletion(account_id)
             raise
 
     async def end_account_deletion(self, account_id: int) -> None:
-        async with self._lock:
-            self._deleting_account_ids.discard(account_id)
+        self._deleting_account_ids.discard(account_id)
 
     async def retry_login_email_protection(self, event_id: int, domain: str) -> None:
         async with self.sessionmaker() as session:
@@ -249,52 +271,89 @@ class ClientPool:
         task = asyncio.create_task(run(), name=f"login-email-protection-retry-{event_id}")
         self._track_protection_task(task)
 
-    async def get_client(self, account_id: int) -> TelegramClient:
-        async with self._lock:
+    async def get_client(self, account_id: int, *, probe: bool = False) -> TelegramClient:
+        async with self._client_locks.setdefault(account_id, asyncio.Lock()):
             if account_id in self._deleting_account_ids:
                 raise ValueError(f"账号 {account_id} 正在删除")
-            existing = self.clients.get(account_id)
-            if existing and existing.is_connected():
-                return existing
             async with self.sessionmaker() as session:
                 tg_session = await session.scalar(
                     select(TgSession)
                     .where(TgSession.account_id == account_id, TgSession.is_active.is_(True))
                     .order_by(TgSession.id.desc())
+                    .limit(1)
                 )
-                if not tg_session:
-                    raise ValueError(f"账号 {account_id} 没有可用 session")
-                session_str = decrypt_text(tg_session.session_encrypted)
+            if tg_session is None:
+                await self._drop_client(account_id)
+                raise ValueError(f"账号 {account_id} 没有可用 session")
+            existing = self.clients.get(account_id)
+            if (
+                existing is not None
+                and self._client_session_ids.get(account_id) == tg_session.id
+                and existing.is_connected()
+            ):
+                if not probe:
+                    return existing
+                try:
+                    async with asyncio.timeout(PROBE_TIMEOUT_SECONDS):
+                        await existing(functions.updates.GetStateRequest(), flood_sleep_threshold=0)
+                except (TimeoutError, OSError):
+                    logger.warning("Telegram connection stopped responding for account %s", account_id)
+                except (AuthKeyDuplicatedError, UnauthorizedError) as exc:
+                    await self._drop_client(account_id)
+                    await self._mark_session_invalid(account_id, tg_session.id, str(exc))
+                    raise ValueError(f"账号 {account_id} session 已失效，请重新登录") from exc
+                else:
+                    return existing
+            await self._drop_client(account_id)
             client = TelegramClient(
-                StringSession(session_str), settings.tg_api_id, settings.tg_api_hash
+                StringSession(decrypt_text(tg_session.session_encrypted)),
+                settings.tg_api_id,
+                settings.tg_api_hash,
             )
             try:
-                await client.connect()
-                if not await client.is_user_authorized():
-                    await client.disconnect()
-                    await self._mark_session_invalid(account_id, "session 未授权或已失效")
+                async with asyncio.timeout(CONNECT_TIMEOUT_SECONDS):
+                    await client.connect()
+                    user = await client.get_me()
+                if user is None:
+                    await self._mark_session_invalid(
+                        account_id, tg_session.id, "session 未授权或已失效"
+                    )
                     raise ValueError(f"账号 {account_id} session 已失效，请重新登录")
+                client.add_event_handler(
+                    lambda event: self._handle_service_message(account_id, event),
+                    events.NewMessage(incoming=True, from_users=REALTIME_SERVICE_SOURCE_IDS),
+                )
+                self.clients[account_id] = client
+                self._client_session_ids[account_id] = tg_session.id
+                await self.catch_up_recent_login_alerts(account_id, client)
             except AuthKeyDuplicatedError as exc:
-                await client.disconnect()
-                await self._mark_session_invalid(account_id, str(exc))
+                if self.clients.get(account_id) is client:
+                    await self._drop_client(account_id)
+                else:
+                    await self._disconnect_client(account_id, client)
+                await self._mark_session_invalid(account_id, tg_session.id, str(exc))
                 raise ValueError(f"账号 {account_id} session 授权密钥已失效，请重新登录") from exc
-            client.add_event_handler(
-                lambda event, aid=account_id: self._handle_service_message(aid, event),
-                events.NewMessage(incoming=True),
-            )
-            self.clients[account_id] = client
-            await self.catch_up_recent_login_alerts(account_id, client)
+            except (Exception, asyncio.CancelledError):
+                if self.clients.get(account_id) is client:
+                    await self._drop_client(account_id)
+                else:
+                    await self._disconnect_client(account_id, client)
+                raise
             return client
 
-    async def _mark_session_invalid(self, account_id: int, error: str) -> None:
+    async def _mark_session_invalid(self, account_id: int, session_id: int, error: str) -> None:
         async with self.sessionmaker() as session:
-            await session.execute(
+            account = await session.get(TgAccount, account_id, with_for_update=True)
+            result = await session.execute(
                 update(TgSession)
-                .where(TgSession.account_id == account_id, TgSession.is_active.is_(True))
+                .where(
+                    TgSession.id == session_id,
+                    TgSession.account_id == account_id,
+                    TgSession.is_active.is_(True),
+                )
                 .values(is_active=False, rotated_at=datetime.now(UTC))
             )
-            account = await session.get(TgAccount, account_id)
-            if account is not None:
+            if account is not None and result.rowcount:
                 account.status = "session_invalid"
                 account.last_error = error[:2000]
             await session.commit()
@@ -313,16 +372,20 @@ class ClientPool:
             return
         cutoff = datetime.now(UTC) - timedelta(seconds=catchup_seconds)
         try:
-            messages = await client.get_messages(777000, limit=10)
+            async with asyncio.timeout(PROBE_TIMEOUT_SECONDS):
+                messages = await client.get_messages(777000, limit=10)
         except Exception:
             logger.exception("Failed to catch up recent 777000 messages for account %s", account_id)
             return
         for message in reversed(messages):
+            if message.out or message.sender_id != 777000:
+                continue
             text = message.message or ""
             received_at = message.date or datetime.now(UTC)
             if received_at.tzinfo is None:
                 received_at = received_at.replace(tzinfo=UTC)
-            if received_at < cutoff or not is_login_email_protection_alert(text):
+            plain_text = is_plain_service_text(message)
+            if received_at < cutoff or not is_login_email_protection_alert(text, plain_text=plain_text):
                 continue
             await self._ingest_service_message(
                 account_id,
@@ -331,6 +394,7 @@ class ClientPool:
                 text,
                 received_at,
                 client,
+                plain_text=plain_text,
             )
 
     def _schedule_login_email_window(
@@ -381,9 +445,11 @@ class ClientPool:
         account_id: int,
         text: str,
         received_at: datetime,
+        *,
+        plain_text: bool = True,
     ) -> bool:
         """Only protect login alerts created after the active session was admitted."""
-        if not is_login_email_protection_alert(text):
+        if not is_login_email_protection_alert(text, plain_text=plain_text):
             return False
         async with self.sessionmaker() as session:
             session_created_at = await session.scalar(
@@ -412,6 +478,8 @@ class ClientPool:
         text: str,
         received_at: datetime,
         client: TelegramClient,
+        *,
+        plain_text: bool = True,
     ) -> None:
         lock = self._service_message_locks.setdefault(account_id, asyncio.Lock())
         async with lock:
@@ -454,7 +522,7 @@ class ClientPool:
         # alerts, including existing rows saved by a manual history pull.
         window_notice = None
         if source_user_id == 777000 and await self._is_post_session_login_alert(
-            account_id, text, received_at
+            account_id, text, received_at, plain_text=plain_text
         ):
             try:
                 window_notice = await self.login_email_protector.record_alert(
@@ -467,7 +535,7 @@ class ClientPool:
                     "Failed to record login email protection window for account %s",
                     account_id,
                 )
-        elif is_login_email_protection_alert(text):
+        elif source_user_id == 777000 and is_login_email_protection_alert(text, plain_text=plain_text):
             logger.info(
                 "Stored baseline login alert without protection for account %s, message %s",
                 account_id,
@@ -523,4 +591,5 @@ class ClientPool:
             text,
             received_at,
             client,
+            plain_text=is_plain_service_text(event.message),
         )

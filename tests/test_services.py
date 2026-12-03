@@ -47,6 +47,35 @@ def test_qr_login_phone_is_normalized_from_telegram_user() -> None:
         phone_from_user(SimpleNamespace(phone=None))
 
 
+def test_sync_me_refreshes_phone_from_telegram() -> None:
+    account = SimpleNamespace(
+        phone_encrypted=None,
+        phone_masked="+44****999",
+        status="active",
+        user_id=None,
+        username=None,
+        first_name=None,
+        last_name=None,
+        last_login_at=None,
+        last_error="old error",
+    )
+    telegram_user = SimpleNamespace(
+        id=123,
+        phone="447700900123",
+        username="updated",
+        first_name="Test",
+        last_name="User",
+    )
+    client = SimpleNamespace(get_me=AsyncMock(return_value=telegram_user))
+    session = SimpleNamespace(commit=AsyncMock())
+
+    asyncio.run(account_ops.sync_me(session, account, client))
+
+    assert account_ops.decrypt_text(account.phone_encrypted) == "+447700900123"
+    assert account.phone_masked == "+447****123"
+    session.commit.assert_awaited_once()
+
+
 def test_account_save_rejects_the_fifty_first_account() -> None:
     session = SimpleNamespace(
         execute=AsyncMock(),
