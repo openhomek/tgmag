@@ -7,6 +7,8 @@ import logging
 import re
 import threading
 import time
+import unicodedata
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email import policy
@@ -27,12 +29,14 @@ from telethon.errors import FloodError
 from app.config import settings
 from app.db.models import (
     AccountSecurity,
+    Admin,
     LoginEmailProtectionEvent,
     LoginEmailWhitelist,
     RuntimeSetting,
     ServiceMessage,
     TgAccount,
 )
+from app.services.audit import audit
 from app.services.crypto import decrypt_text, encrypt_text
 from app.tg import account_ops
 
@@ -44,10 +48,18 @@ DOMAIN_PATTERN = re.compile(
     r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
 )
 LOGIN_CODE_VALUE_PATTERN = re.compile(r"(?<!\d)\d{5,8}(?!\d)")
+# Telegram documents a 5–7 digit code with optional hyphens. For a protection
+# action, require it in the opening sentence or immediately after the heading.
+LOGIN_CODE_NOTICE_PATTERN = re.compile(
+    r"^[^\d.!?。！？؟…।॥\r\n]*?(?:\r?\n[^\S\r\n]*)?"
+    r"(?<![A-Za-z+/@\-‐‑–])(?:\d[\-‐‑–]*){5,7}"
+    r"(?=[^\S\r\n]*(?:[.!?。！？؟…।॥\r\n]|$))"
+)
 LOGIN_CODE_ALERT_PATTERNS = tuple(
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
-        r"\b(?:your\s+)?login\s+code\b",
+        r"\b(?:your\s+)?login[\s\-‐‑–]+code\b",
+        r"\binlogcode\b",
         r"登录(?:验证)?码|登录代码",
         r"код\s+для\s+входа",
         r"c[oó]digo\s+(?:de\s+)?(?:inicio\s+de\s+sesi[oó]n|login)",
@@ -93,6 +105,17 @@ class LoginEmailWindowNotice:
     starts_new_window: bool
 
 
+class LoginEmailChangeInProgress(ValueError):
+    pass
+
+
+def validate_login_email_address(value: str) -> str:
+    email = value.strip()
+    if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        raise ValueError("邮箱地址格式无效，请重新输入。")
+    return email
+
+
 def format_wait_deadline(seconds: float, *, now: datetime | None = None) -> str:
     current = now or datetime.now(UTC)
     if current.tzinfo is None:
@@ -136,13 +159,21 @@ def parse_login_email_window_hours(raw_hours: object) -> int:
     return hours
 
 
-def is_login_code_alert(text: str) -> bool:
+def is_login_code_alert(text: str, *, telegram_service_notice: bool = False) -> bool:
     """Recognize the 777000 login-code alert without depending on its full wording."""
-    value = text or ""
+    value = unicodedata.normalize("NFKC", text or "")
+    value = "".join(char for char in value if unicodedata.category(char) != "Cf")
+    if telegram_service_notice and LOGIN_CODE_NOTICE_PATTERN.match(value.lstrip()):
+        return True
     return bool(
         LOGIN_CODE_VALUE_PATTERN.search(value)
         and any(pattern.search(value) for pattern in LOGIN_CODE_ALERT_PATTERNS)
     )
+
+
+def is_login_email_protection_alert(text: str, *, plain_text: bool = True) -> bool:
+    """Classify a message from the verified Telegram service sender."""
+    return plain_text and is_login_code_alert(text, telegram_service_notice=True)
 
 
 async def recover_incomplete_events(
@@ -472,13 +503,17 @@ class LoginEmailProtector:
         sessionmaker: async_sessionmaker[AsyncSession],
         bot: Bot,
         reader: GmailCodeReader | None = None,
+        *,
+        get_client: Callable[[int], Awaitable[TelegramClient]] | None = None,
     ) -> None:
         self.sessionmaker = sessionmaker
         self.bot = bot
         self.reader = reader or GmailCodeReader()
+        self._get_client = get_client
         self._account_locks: dict[int, asyncio.Lock] = {}
         self._change_locks: dict[int, asyncio.Lock] = {}
         self._window_waiters: dict[int, asyncio.Task[None]] = {}
+        self.manual_email_waits: dict[int, datetime] = {}
         self._gmail_slots = asyncio.Semaphore(3)
 
     def has_window_waiter(self, event_id: int) -> bool:
@@ -487,7 +522,74 @@ class LoginEmailProtector:
 
     def has_change_in_progress(self, account_id: int) -> bool:
         lock = self._change_locks.get(account_id)
-        return lock is not None and lock.locked()
+        return (lock is not None and lock.locked()) or self.manual_email_wait_remaining(account_id) > 0
+
+    def manual_email_wait_remaining(self, account_id: int) -> float:
+        deadline = getattr(self, "manual_email_waits", {}).get(account_id)
+        if deadline is None:
+            return 0
+        return max(0, (deadline - datetime.now(UTC)).total_seconds())
+
+    async def request_manual_change(
+        self, account_id: int, email: str, client: TelegramClient
+    ) -> tuple[dict[str, str | int], datetime]:
+        lock = self._change_locks.setdefault(account_id, asyncio.Lock())
+        if lock.locked():
+            raise LoginEmailChangeInProgress("该账号正在处理换绑请求，请稍后再试。")
+        async with lock:
+            remaining = self.manual_email_wait_remaining(account_id)
+            if remaining > 0:
+                raise LoginEmailChangeInProgress(
+                    f"该账号已发送换绑验证码，请等待至 {format_wait_deadline(remaining)}。"
+                )
+            async with self.sessionmaker() as session:
+                automatic = await session.scalar(
+                    select(LoginEmailProtectionEvent)
+                    .where(
+                        LoginEmailProtectionEvent.account_id == account_id,
+                        LoginEmailProtectionEvent.status.in_({"requesting", "waiting_email"}),
+                    )
+                    .limit(1)
+                )
+            if automatic is not None:
+                raise LoginEmailChangeInProgress("该账号正在自动换绑，请等待处理结束。")
+            sent = await account_ops.send_login_email_code(client, email)
+            deadline = datetime.now(UTC) + timedelta(seconds=settings.login_email_poll_timeout_seconds)
+            self.manual_email_waits[account_id] = deadline
+            return sent, deadline
+
+    async def confirm_manual_change(
+        self,
+        account_id: int,
+        email: str,
+        code: str,
+        code_length: int,
+        deadline: datetime,
+        client: TelegramClient,
+        *,
+        admin_user_id: int,
+        audit_action: str,
+    ) -> str:
+        if not code.isascii() or not code.isdigit() or len(code) != code_length:
+            raise ValueError("验证码格式不正确，请重新输入邮件中的验证码。")
+        async with self._change_locks.setdefault(account_id, asyncio.Lock()):
+            if deadline <= datetime.now(UTC) or self.manual_email_waits.get(account_id) != deadline:
+                raise ValueError("本次换绑流程已失效，请重新配置。")
+            result = await account_ops.confirm_login_email(client, code)
+            confirmed_email = str(getattr(result, "email", "") or "")
+            if confirmed_email.lower() != email.lower():
+                raise ValueError("Telegram 返回的邮箱与本次目标邮箱不一致，请刷新账号详情。")
+            async with self.sessionmaker() as session:
+                security = await session.get(AccountSecurity, account_id)
+                if security is None:
+                    security = AccountSecurity(account_id=account_id, has_2fa=False)
+                    session.add(security)
+                security.login_email_encrypted = encrypt_text(confirmed_email)
+                admin = await session.scalar(select(Admin).where(Admin.telegram_user_id == admin_user_id))
+                await audit(session, admin, audit_action, "account", str(account_id))
+                await session.commit()
+            self.manual_email_waits.pop(account_id, None)
+            return confirmed_email
 
     async def cancel_account_tasks(self, account_id: int, event_ids: set[int]) -> None:
         """Cancel protection waiters and forget per-account synchronization state."""
@@ -504,6 +606,7 @@ class LoginEmailProtector:
             self._window_waiters.pop(event_id, None)
         self._account_locks.pop(account_id, None)
         self._change_locks.pop(account_id, None)
+        self.manual_email_waits.pop(account_id, None)
 
     async def _notify(
         self,
@@ -718,8 +821,16 @@ class LoginEmailProtector:
                     await asyncio.sleep(delay)
                     continue
 
+                manual_wait = self.manual_email_wait_remaining(account_id)
+                if manual_wait > 0:
+                    await asyncio.sleep(min(manual_wait, 1))
+                    continue
+                if self._get_client is not None:
+                    client = await self._get_client(account_id)
                 change_lock = self._change_locks.setdefault(account_id, asyncio.Lock())
                 async with change_lock:
+                    if self.manual_email_wait_remaining(account_id) > 0:
+                        continue
                     lock = self._account_locks.setdefault(account_id, asyncio.Lock())
                     async with lock:
                         prepared = await self._prepare_window_change(event_id)
@@ -754,6 +865,14 @@ class LoginEmailProtector:
             if account is None:
                 event.status = "failed"
                 event.error = "账号不存在"
+                await session.commit()
+                return None
+            if await session.get(LoginEmailWhitelist, event.account_id) is not None:
+                event.status = "whitelisted"
+                await session.commit()
+                return None
+            if not settings.login_email_protection_enabled:
+                event.status = "disabled"
                 await session.commit()
                 return None
             domain = await get_selected_domain(session)
@@ -812,7 +931,7 @@ class LoginEmailProtector:
                 raise ValueError("保护事件不存在")
             account_id = event.account_id
         change_lock = self._change_locks.setdefault(account_id, asyncio.Lock())
-        if change_lock.locked():
+        if self.has_change_in_progress(account_id):
             raise ValueError("该账号正在等待换绑邮件，请勿重复请求验证码")
         async with change_lock:
             lock = self._account_locks.setdefault(account_id, asyncio.Lock())
@@ -927,8 +1046,8 @@ class LoginEmailProtector:
         summary = await self._window_summary(event_id)
         try:
             if requested_at is None:
-                await account_ops.send_login_email_code(client, target_email)
                 requested_at = datetime.now(UTC)
+                await account_ops.send_login_email_code(client, target_email)
                 logger.info(
                     "Requested one login email verification code for event %s account %s",
                     event_id,

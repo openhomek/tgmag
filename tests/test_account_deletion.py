@@ -180,7 +180,8 @@ def test_deletion_fence_cancels_only_target_account_tasks_and_connection() -> No
     target_client = SimpleNamespace(disconnect=AsyncMock())
     other_client = SimpleNamespace(disconnect=AsyncMock())
     pool = ClientPool.__new__(ClientPool)
-    pool._lock = asyncio.Lock()
+    pool._client_locks = {}
+    pool._client_session_ids = {11: 1, 22: 2}
     pool._deleting_account_ids = set()
     pool._service_message_locks = {11: asyncio.Lock(), 22: asyncio.Lock()}
     pool.clients = {11: target_client, 22: other_client}

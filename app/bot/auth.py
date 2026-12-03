@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiogram import BaseMiddleware
+from aiogram.enums import ChatType
 from aiogram.types import CallbackQuery, Message, TelegramObject
 from sqlalchemy import select
 
@@ -20,12 +21,16 @@ class AdminOnlyMiddleware(BaseMiddleware):
     ) -> Any:
         if isinstance(event, Message):
             user = event.from_user
+            message = event
         elif isinstance(event, CallbackQuery):
             user = event.from_user
+            message = event.message
         else:
-            user = None
-        if user is None:
             return await handler(event, data)
+        if not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE or user is None:
+            if isinstance(event, CallbackQuery):
+                await event.answer("请在 Bot 私聊中操作。", show_alert=True)
+            return None
         sessionmaker = data["sessionmaker"]
         async with sessionmaker() as session:
             admin = await session.scalar(

@@ -6,14 +6,17 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlencode
+from unittest.mock import AsyncMock
 
 import pytest
+from aiogram.types import Message
 from aiohttp import web
 
+from app.bot.auth import AdminOnlyMiddleware
 from app.config import settings
 from app.services.security_health import SecurityHealthCheck, SecurityHealthReport
 from app.webapp.auth import validate_init_data
-from app.webapp.server import error_middleware, security_health_payload
+from app.webapp.server import api_account_login_email, error_middleware, security_health_payload
 
 
 def signed_init_data(auth_date: int) -> str:
@@ -39,6 +42,36 @@ def test_valid_init_data_is_accepted() -> None:
 def test_stale_or_future_init_data_is_rejected(offset: int) -> None:
     with pytest.raises(web.HTTPUnauthorized):
         validate_init_data(signed_init_data(int(time.time()) + offset))
+
+
+def test_bot_does_not_run_admin_commands_in_groups() -> None:
+    message = Message.model_validate({
+        "message_id": 1,
+        "date": 0,
+        "chat": {"id": -10, "type": "group"},
+        "from": {"id": settings.admin_ids[0], "is_bot": False, "first_name": "Test"},
+        "text": "/export_session",
+    })
+    handler = AsyncMock()
+    asyncio.run(AdminOnlyMiddleware()(handler, message, {}))
+    handler.assert_not_awaited()
+
+
+def test_web_login_email_confirmation_requires_a_matching_pending_request(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from app.webapp import server
+
+    monkeypatch.setattr(server, "authenticated", AsyncMock(return_value=SimpleNamespace(id=2)))
+    client_pool = SimpleNamespace(get_client=AsyncMock(), login_email_protector=object())
+    request = SimpleNamespace(
+        app={"client_pool": client_pool, "pending_login_email": {}},
+        match_info={"account_id": "7"},
+        json=AsyncMock(return_value={"action": "confirm", "code": "123456"}),
+    )
+    with pytest.raises(web.HTTPConflict):
+        asyncio.run(api_account_login_email(request))
+    client_pool.get_client.assert_not_awaited()
 
 
 def test_mini_app_escapes_dynamic_html() -> None:

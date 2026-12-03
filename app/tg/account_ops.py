@@ -142,6 +142,13 @@ async def save_logged_in_account(
     me: types.User,
     twofa_password: str | None = None,
 ) -> TgAccount:
+    # Telegram's own user record is authoritative when it includes a phone
+    # number.  This also corrects a mistyped phone supplied with an imported
+    # StringSession while keeping compatibility with older/test sessions that
+    # do not expose the field.
+    telegram_phone = str(getattr(me, "phone", "") or "").strip()
+    if telegram_phone:
+        phone = telegram_phone if telegram_phone.startswith("+") else f"+{telegram_phone}"
     # Serialize account creation so concurrent login/import flows cannot cross
     # the system-wide account limit together. This is a PostgreSQL transaction lock.
     await session.execute(text(f"SELECT pg_advisory_xact_lock({ACCOUNT_CAPACITY_LOCK_ID})"))
@@ -149,7 +156,14 @@ async def save_logged_in_account(
     if account is None:
         phone_masked = mask_phone(phone)
         candidates = list(
-            (await session.scalars(select(TgAccount).where(TgAccount.phone_masked == phone_masked))).all()
+            (
+                await session.scalars(
+                    select(TgAccount).where(
+                        TgAccount.phone_masked == phone_masked,
+                        TgAccount.user_id.is_(None),
+                    )
+                )
+            ).all()
         )
         account = next(
             (row for row in candidates if decrypt_text(row.phone_encrypted) == phone),
@@ -208,6 +222,11 @@ async def import_session(session: AsyncSession, phone: str, session_str: str) ->
 
 async def sync_me(session: AsyncSession, account: TgAccount, client: TelegramClient) -> TgAccount:
     me = await client.get_me()
+    telegram_phone = str(getattr(me, "phone", "") or "").strip()
+    if telegram_phone:
+        phone = telegram_phone if telegram_phone.startswith("+") else f"+{telegram_phone}"
+        account.phone_encrypted = encrypt_text(phone)
+        account.phone_masked = mask_phone(phone)
     account.user_id = me.id
     account.username = me.username
     account.first_name = me.first_name
