@@ -966,11 +966,9 @@ sudo systemctl status tg-account-bot --no-pager
 
 ## 更新代码并快速重启
 
-以下命令适用于按部署指南安装的组织版。默认部署目录为 `/opt/tg-account-bot`，当前分支为 `main`，`origin` 指向 `openhomek/tgmag`。使用自定义目录时，请替换命令中的路径。
-
 ### 快速更新代码
 
-从上一版组织版更新到本次跨语言验证码识别和连接修复，只需要拉取代码并重启服务。复制执行整段命令即可。
+按默认路径部署并使用本仓库 `main` 分支的实例，复制执行整段命令即可。自定义部署请替换目录。
 
 ```bash
 cd /opt/tg-account-bot && \
@@ -979,38 +977,7 @@ sudo systemctl restart tg-account-bot && \
 sudo systemctl status tg-account-bot --no-pager
 ```
 
-### 完整升级
-
-跨多个版本升级、涉及依赖或数据库迁移，或不确定当前版本时，先备份数据库和 `.env`，再复制执行整段命令。
-
-```bash
-cd /opt/tg-account-bot && \
-sudo -u tg-account-bot git pull --ff-only origin main && \
-sudo -u tg-account-bot .venv/bin/python -m pip install -r requirements.txt && \
-sudo -u tg-account-bot .venv/bin/alembic upgrade head && \
-sudo systemctl restart tg-account-bot && \
-sudo systemctl status tg-account-bot --no-pager
-```
-
-### 只修改了 `.env`
-
-保存 `.env` 后重启服务即可：
-
-```bash
-sudo systemctl restart tg-account-bot
-sudo systemctl status tg-account-bot --no-pager
-```
-
-### 实时查看启动日志
-
-```bash
-sudo journalctl -u tg-account-bot -f
-```
-
-按 `Ctrl+C` 退出日志查看，不会停止 Bot。
-
-> [!NOTE]
-> 本地与远端历史分叉，或拉取会覆盖未提交修改时，Git 会报错并停止命令链。可以先用 `git status` 查看本地状态。
+跨多个版本升级或涉及依赖、数据库变更时，见 [完整升级](DEPLOY.md#12-升级)。
 
 ## 常用运维命令
 

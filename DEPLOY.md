@@ -367,9 +367,9 @@ pg_restore --list /opt/tg-account-bot/data/backups/manual.dump
 
 ## 12. 升级
 
-现有组织版更新到本次跨语言验证码识别和连接修复时，复制执行 [README 的快速更新命令](README.md#快速更新代码)。
+普通代码更新见 [快速更新命令](README.md#快速更新代码)。
 
-跨多个版本升级或涉及依赖和数据库迁移时，先备份数据库和 `.env`，再复制执行整段命令。此处使用部署默认路径和 `openhomek/tgmag` 的 `main` 分支。
+跨多个版本升级或涉及依赖、数据库变更时，先备份数据库和 `.env`，再执行整段命令。
 
 ```bash
 cd /opt/tg-account-bot && \
@@ -379,8 +379,6 @@ sudo -u tg-account-bot .venv/bin/alembic upgrade head && \
 sudo systemctl restart tg-account-bot && \
 sudo systemctl status tg-account-bot --no-pager
 ```
-
-如果新版本迁移失败，不要反复重启服务。保留日志、当前代码版本和迁移输出，再决定修复或从升级前备份恢复。
 
 ## 13. 常见故障
 
