@@ -23,19 +23,18 @@ from app.tg.client_pool import ClientPool
 
 
 def normalize_target(target: str) -> str | int:
-    stripped = target.strip()
-    if stripped.lstrip("-").isdigit():
-        return int(stripped)
-    return stripped
+    normalized = canonicalize_target_ref(target)
+    if normalized.lstrip("-").isdigit():
+        return int(normalized)
+    return normalized
 
 
 async def get_peer(pool: ClientPool, account_id: int, target: str):
     client = await pool.get_client(account_id)
-    return client, await resolve_target_entity(pool, account_id, target)
+    return client, await resolve_target_entity(pool, client, target)
 
 
-async def resolve_target_entity(pool: ClientPool, account_id: int, target: str):
-    client = await pool.get_client(account_id)
+async def resolve_target_entity(pool: ClientPool, client, target: str):
     normalized = normalize_target(target)
     try:
         return await client.get_input_entity(normalized)
@@ -51,7 +50,7 @@ async def resolve_target_entity(pool: ClientPool, account_id: int, target: str):
 
 async def send_message(pool: ClientPool, account_id: int, target: str, text: str) -> dict[str, int]:
     client = await pool.get_client(account_id)
-    entity = await resolve_target_entity(pool, account_id, target)
+    entity = await resolve_target_entity(pool, client, target)
     msg = await client.send_message(entity, text)
     return {"message_id": msg.id}
 
@@ -81,7 +80,7 @@ async def subscribe(pool: ClientPool, account_id: int, target: str) -> dict[str,
     try:
         client, peer = await get_peer(pool, account_id, target)
     except ValueError as exc:
-        if target.strip().lstrip("-").isdigit():
+        if isinstance(normalize_target(target), int):
             raise ValueError(
                 "未加入的私有群无法仅凭 ID 加入，请改用已授权的 t.me/+ 邀请链接"
             ) from exc
@@ -123,8 +122,8 @@ async def forward(
     target: str,
 ) -> dict[str, int]:
     client = await pool.get_client(account_id)
-    from_peer = await resolve_target_entity(pool, account_id, source)
-    to_peer = await resolve_target_entity(pool, account_id, target)
+    from_peer = await resolve_target_entity(pool, client, source)
+    to_peer = await resolve_target_entity(pool, client, target)
     result = await client(
         ForwardMessagesRequest(
             from_peer=from_peer,

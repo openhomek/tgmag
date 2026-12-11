@@ -333,7 +333,7 @@ async function loadBootstrap({ quiet = false } = {}) {
       ? "Telegram 未提供登录信息。可先点击右上角刷新重试；仍失败时，请完全关闭此页后再从机器人的“打开”按钮进入。"
       : "当前页面缺少 Telegram 安全登录信息，请从机器人资料页的“打开应用”按钮进入。";
     showNotice(message, "error");
-    return;
+    return false;
   }
   const refresh = qs("#refreshBtn");
   refresh.classList.add("busy");
@@ -344,11 +344,13 @@ async function loadBootstrap({ quiet = false } = {}) {
     await loadAccountPage(state.accountPage);
     if (!quiet) showNotice("");
     loadJobs();
+    return true;
   } catch (error) {
     const detail = error.status === 401
       ? "Telegram 登录信息已过期，请完全关闭后从机器人的“打开”按钮重新进入"
       : error.message;
     showNotice(`加载失败：${detail}`, "error");
+    return false;
   } finally {
     refresh.classList.remove("busy");
   }
@@ -538,22 +540,32 @@ function renderAccountDetail(account) {
 }
 
 async function deleteAccount(account, button) {
-  const label = account.username ? `@${account.username}` : account.phone_masked;
-  const firstConfirmed = await confirmAction(`确认要删除账号 #${account.id}（${label}）吗？\n\n系统将删除该账号的全部关联数据。`);
-  if (!firstConfirmed) return;
-  const finalConfirmed = await confirmAction(`最后确认：永久删除账号 #${account.id}，操作无法撤销。是否继续？`);
-  if (!finalConfirmed) return;
-
-  setBusy(button, true, "正在永久删除…");
+  if (button.disabled) return;
+  setBusy(button, true, "等待确认…");
+  let data;
   try {
-    const data = await api(`/accounts/${account.id}`, { method: "DELETE" });
-    closeAccountDetail(false);
-    await loadBootstrap({ quiet: true });
-    showNotice(data.message || `账号 #${account.id} 已删除`, "ok");
+    const label = account.username ? `@${account.username}` : (account.phone_masked || `账号 #${account.id}`);
+    if (!(await confirmAction(`确认要删除账号 #${account.id}（${label}）吗？\n\n系统将删除该账号的全部关联数据。`))) return;
+    if (!(await confirmAction(`最后确认：永久删除账号 #${account.id}，操作无法撤销。是否继续？`))) return;
+    if (state.activeAccountId !== Number(account.id)) return;
+    button.textContent = "正在永久删除…";
+    data = await api(`/accounts/${account.id}`, { method: "DELETE" });
   } catch (error) {
+    if (error.status === 404) {
+      if (state.activeAccountId === Number(account.id)) closeAccountDetail(false);
+      showNotice(error.message);
+      await loadBootstrap({ quiet: true });
+      return;
+    }
     showNotice(`删除失败：${error.message}`, "error");
+    return;
+  } finally {
     setBusy(button, false);
   }
+  if (state.activeAccountId === Number(account.id)) closeAccountDetail(false);
+  const message = data.message || `账号 #${account.id} 已删除`;
+  const refreshed = await loadBootstrap({ quiet: true });
+  showNotice(refreshed ? message : `${message}。账号列表刷新失败，请点击刷新。`, refreshed ? "ok" : "error");
 }
 
 async function submitPhoneLogin(event) {
