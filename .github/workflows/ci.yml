@@ -11,12 +11,26 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:13
+        env:
+          POSTGRES_PASSWORD: test-password
+          POSTGRES_DB: tg_account_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d tg_account_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       BOT_TOKEN: "test-token"
       TG_API_ID: "123456"
       TG_API_HASH: "00000000000000000000000000000000"
       ADMIN_IDS: "123456789"
       DATABASE_URL: "postgresql+asyncpg://tg_bot:change_me@127.0.0.1:5432/tg_account_bot"
+      TEST_POSTGRES_URL: "postgresql+asyncpg://postgres:test-password@127.0.0.1:5432/tg_account_test"
       FERNET_KEY: "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
       MINI_APP_ENABLED: "false"
       LOGIN_EMAIL_PROTECTION_ENABLED: "false"

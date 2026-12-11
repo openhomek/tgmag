@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from cryptography.fernet import InvalidToken
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from telethon import TelegramClient, functions, types
@@ -100,6 +101,22 @@ def phone_from_user(user: types.User) -> str:
     return phone if phone.startswith("+") else f"+{phone}"
 
 
+def account_phone(account: TgAccount) -> str | None:
+    try:
+        return decrypt_text(account.phone_encrypted) or None
+    except (InvalidToken, ValueError):
+        logger.warning("Could not decrypt phone for account #%s", account.id)
+        return None
+
+
+async def find_account_by_phone(
+    session: AsyncSession, phone: str
+) -> TgAccount | None:
+    query = select(TgAccount).where(TgAccount.phone_masked == mask_phone(phone))
+    candidates = await session.scalars(query.order_by(TgAccount.id))
+    return next((account for account in candidates.all() if account_phone(account) == phone), None)
+
+
 async def complete_login(
     phone: str,
     code: str,
@@ -155,20 +172,7 @@ async def save_logged_in_account(
     account = await session.scalar(select(TgAccount).where(TgAccount.user_id == me.id))
     if account is None:
         phone_masked = mask_phone(phone)
-        candidates = list(
-            (
-                await session.scalars(
-                    select(TgAccount).where(
-                        TgAccount.phone_masked == phone_masked,
-                        TgAccount.user_id.is_(None),
-                    )
-                )
-            ).all()
-        )
-        account = next(
-            (row for row in candidates if decrypt_text(row.phone_encrypted) == phone),
-            None,
-        )
+        account = await find_account_by_phone(session, phone)
         if account is None:
             total = int(await session.scalar(select(func.count()).select_from(TgAccount)) or 0)
             require_account_capacity(total)
