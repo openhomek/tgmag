@@ -182,6 +182,8 @@ sudo -u tg-account-bot .venv/bin/python -m compileall -q app tests alembic
 sudo -u tg-account-bot .venv/bin/alembic current
 ```
 
+删除账号、事务回滚和批量任务并发用例需要独立的测试 PostgreSQL。运行 `TEST_POSTGRES_URL='postgresql+asyncpg://test_user:test_password@127.0.0.1:5433/tg_account_test' .venv/bin/python -m pytest -q`，测试会在该库的临时 schema 中执行 Alembic 迁移。CI 会自动提供测试库。
+
 需要前台排错时：
 
 ```bash

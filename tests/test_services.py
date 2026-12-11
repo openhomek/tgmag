@@ -342,3 +342,28 @@ def test_full_security_check_uses_current_runtime_state_without_historical_event
     assert report.available is True
     assert "✅ 可用" in report.render()
     assert "最近端到端真实保护" not in report.render()
+
+
+def test_batch_send_resolves_the_canonical_target_with_the_sending_client() -> None:
+    client = SimpleNamespace(
+        get_input_entity=AsyncMock(return_value="peer"),
+        send_message=AsyncMock(return_value=SimpleNamespace(id=42)),
+    )
+    pool = SimpleNamespace(get_client=AsyncMock(return_value=client))
+
+    result = asyncio.run(batch_ops.send_message(pool, 11, "https://t.me/Example/", "hello"))
+
+    assert result == {"message_id": 42}
+    pool.get_client.assert_awaited_once_with(11)
+    client.get_input_entity.assert_awaited_once_with("@example")
+    client.send_message.assert_awaited_once_with("peer", "hello")
+
+def test_phone_lookup_skips_a_corrupt_record_with_the_same_mask() -> None:
+    phone = "+447700900123"
+    corrupt = SimpleNamespace(id=1, phone_encrypted="unreadable")
+    other = SimpleNamespace(id=2, phone_encrypted=account_ops.encrypt_text("+447799999123"))
+    matching = SimpleNamespace(id=3, phone_encrypted=account_ops.encrypt_text(phone))
+    rows = SimpleNamespace(all=lambda: [corrupt, other, matching])
+    session = SimpleNamespace(scalars=AsyncMock(return_value=rows))
+
+    assert asyncio.run(account_ops.find_account_by_phone(session, phone)) is matching

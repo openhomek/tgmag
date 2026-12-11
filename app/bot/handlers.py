@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import shlex
 import tempfile
 import urllib.request
@@ -87,11 +88,15 @@ from app.db.models import (
     TgAccount,
     TgSession,
 )
-from app.services.account_deletion import delete_account_records
+from app.services.account_deletion import (
+    AccountDeletionInProgress,
+    AccountNotFound,
+    delete_managed_account,
+)
 from app.services.audit import audit
 from app.services.backups import create_database_backup_async
 from app.services.crypto import decrypt_text
-from app.services.jobs import add_job_item, create_job, finish_job
+from app.services.jobs import add_job_item, create_job, finish_job, require_job_accounts
 from app.services.login_email_protection import (
     add_available_domain,
     delete_available_domain,
@@ -112,6 +117,7 @@ from app.services.targets import canonicalize_target_ref, require_allowed_target
 from app.tg import account_ops, batch_ops
 from app.tg.client_pool import ClientPool
 
+logger = logging.getLogger(__name__)
 router = Router()
 router.message.middleware(AdminOnlyMiddleware())
 router.callback_query.middleware(AdminOnlyMiddleware())
@@ -942,21 +948,8 @@ async def login_phone(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     phone = (message.text or "").strip()
-    phone_masked = account_ops.mask_phone(phone)
     async with sessionmaker() as session:
-        candidates = list(
-            (
-                await session.scalars(select(TgAccount).where(TgAccount.phone_masked == phone_masked))
-            ).all()
-        )
-        existing = next(
-            (
-                account
-                for account in candidates
-                if decrypt_text(account.phone_encrypted) == phone
-            ),
-            None,
-        )
+        existing = await account_ops.find_account_by_phone(session, phone)
         if existing is not None:
             active_session = await session.scalar(
                 select(TgSession.id)
@@ -1547,6 +1540,7 @@ async def run_one_or_many(
     async with sessionmaker() as session:
         try:
             await require_allowed_target(session, target_ref)
+            await require_job_accounts(session, account_ids)
         except ValueError as exc:
             await message.answer(str(exc), reply_markup=settings_panel())
             return
@@ -1556,7 +1550,7 @@ async def run_one_or_many(
         await session.commit()
         job_id = job.id
     gate = RateGate(rate)
-    ok = failed = 0
+    ok = failed = skipped = 0
     async with sessionmaker() as session:
         job = await session.get(Job, job_id)
         if job is None:
@@ -1567,11 +1561,16 @@ async def run_one_or_many(
                 await gate.wait()
                 try:
                     result = await func(client_pool, account_id, target_ref, *op_args)
-                    await add_job_item(session, job, account_id, target_ref, "ok", result=result)
-                    ok += 1
                 except Exception as exc:
-                    await add_job_item(session, job, account_id, target_ref, "failed", error=str(exc))
-                    failed += 1
+                    if await add_job_item(session, job, account_id, target_ref, "failed", error=str(exc)):
+                        failed += 1
+                    else:
+                        skipped += 1
+                else:
+                    if await add_job_item(session, job, account_id, target_ref, "ok", result=result):
+                        ok += 1
+                    else:
+                        skipped += 1
                 await session.commit()
             await finish_job(session, job, "finished_with_errors" if failed else "finished")
         except Exception as exc:
@@ -1583,7 +1582,10 @@ async def run_one_or_many(
             await session.commit()
             return
         await session.commit()
-    await message.answer(f"{job_type} 完成：成功 {ok}，失败 {failed}")
+    summary = f"{job_type} 完成：成功 {ok}，失败 {failed}"
+    if skipped:
+        summary += f"，已删除账号 {skipped}"
+    await message.answer(summary)
 
 
 async def forward_to_target(
@@ -1660,7 +1662,7 @@ async def many_batch_command(
     try:
         start_id, count = int(a[0]), int(a[1])
         message_id = int(a[3]) if command in {"react_all", "view_post_all", "forward_all"} else None
-        if start_id <= 0 or not 1 <= count <= 200 or (message_id is not None and message_id <= 0):
+        if not 1 <= start_id <= 2**31 - 1 or not 1 <= count <= 200 or (message_id is not None and message_id <= 0):
             raise ValueError
     except ValueError:
         await message.answer("起始账号 ID、数量和消息 ID 必须为正整数，数量最多为 200。")
@@ -1864,30 +1866,35 @@ async def account_delete_callback(
     if not callback.message:
         return
     try:
-        await client_pool.begin_account_deletion(account_id)
-        try:
-            async with sessionmaker() as session:
-                admin = await session.scalar(
-                    select(Admin).where(Admin.telegram_user_id == callback.from_user.id)
-                )
-                try:
-                    result = await delete_account_records(session, account_id, admin)
-                    await session.commit()
-                except Exception:
-                    await session.rollback()
-                    raise
-        finally:
-            await client_pool.end_account_deletion(account_id)
-        text, rows, page, pages = await accounts_text_and_rows(sessionmaker, accounts_page)
-        message = f"账号 #{result.account_id} 已从系统永久删除。\n\n{text}"
-        panel = accounts_panel(rows, page, pages)
-    except Exception as exc:
-        message = f"删除失败：{exc}"
+        result = await delete_managed_account(sessionmaker, client_pool, account_id, callback.from_user.id)
+    except AccountNotFound as exc:
+        message = str(exc)
+        panel = main_menu()
+    except AccountDeletionInProgress as exc:
+        message = str(exc)
         panel = account_actions_panel(account_id, accounts_page)
-    try:
-        await callback.message.edit_text(message, reply_markup=panel)
-    except TelegramBadRequest:
-        await callback.message.answer(message, reply_markup=panel)
+    except Exception:
+        logger.exception("Bot account deletion failed for account %s", account_id)
+        message = "暂时无法确认删除结果，请刷新账号列表后重试。"
+        panel = account_actions_panel(account_id, accounts_page)
+    else:
+        message = f"账号 #{result.account_id} 已从系统永久删除。"
+        try:
+            text, rows, page, pages = await accounts_text_and_rows(sessionmaker, accounts_page)
+        except Exception:
+            logger.exception("Could not refresh the account list after deleting account %s", account_id)
+            message += "\n账号列表暂时无法刷新，请重新打开账号管理。"
+            panel = main_menu()
+        else:
+            message += f"\n\n{text}"
+            panel = accounts_panel(rows, page, pages)
+    if isinstance(panel, InlineKeyboardMarkup):
+        try:
+            await callback.message.edit_text(message, reply_markup=panel)
+            return
+        except TelegramBadRequest:
+            pass
+    await callback.message.answer(message, reply_markup=panel)
 
 
 @router.callback_query(F.data.startswith("acct_action:"))

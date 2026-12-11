@@ -42,10 +42,14 @@ from app.db.models import (
     TgAccount,
     TgSession,
 )
-from app.services.account_deletion import delete_account_records
+from app.services.account_deletion import (
+    AccountDeletionInProgress,
+    AccountNotFound,
+    delete_managed_account,
+)
 from app.services.audit import audit
 from app.services.crypto import decrypt_text
-from app.services.jobs import add_job_item, create_job, finish_job
+from app.services.jobs import add_job_item, create_job, finish_job, require_job_accounts
 from app.services.login_email_protection import (
     LoginEmailChangeInProgress,
     format_wait_deadline,
@@ -102,6 +106,16 @@ async def security_headers_middleware(request: web.Request, handler):
     if request.path.startswith(("/mini-app/api/", "/mini-app/static/")):
         response.headers["Cache-Control"] = "no-store"
     return response
+
+
+async def json_object(request: web.Request) -> dict[str, Any]:
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text="请求正文不是有效的 JSON") from exc
+    if not isinstance(payload, dict):
+        raise web.HTTPBadRequest(text="请求正文必须是 JSON 对象")
+    return payload
 
 
 class EmailCodeRequired(Exception):
@@ -424,7 +438,7 @@ async def api_monitor_update(request: web.Request) -> web.Response:
     user = await authenticated(request)
     sessionmaker = request.app["sessionmaker"]
     client_pool: ClientPool = request.app["client_pool"]
-    data = await request.json()
+    data = await json_object(request)
     action = str(data.get("action") or "").strip().lower()
     if action == "on":
         await client_pool.start_service_monitor()
@@ -539,7 +553,7 @@ async def api_login_start(request: web.Request) -> web.Response:
     user = await authenticated(request)
     await prune_pending_logins(request.app)
     sessionmaker = request.app["sessionmaker"]
-    data = await request.json()
+    data = await json_object(request)
     phone = str(data.get("phone") or "").strip()
     if not phone:
         raise web.HTTPBadRequest(text="phone required")
@@ -557,19 +571,8 @@ async def api_login_start(request: web.Request) -> web.Response:
                 "message": f"上一条验证码请求仍有效（{detail}），本次未重复发码",
             }
         )
-    phone_masked = account_ops.mask_phone(phone)
     async with sessionmaker() as session:
-        candidates = list(
-            (
-                await session.scalars(
-                    select(TgAccount).where(TgAccount.phone_masked == phone_masked)
-                )
-            ).all()
-        )
-        existing = next(
-            (account for account in candidates if decrypt_text(account.phone_encrypted) == phone),
-            None,
-        )
+        existing = await account_ops.find_account_by_phone(session, phone)
         if existing is not None:
             active_session = await session.scalar(
                 select(TgSession.id)
@@ -653,7 +656,7 @@ async def api_login_qr_poll(request: web.Request) -> web.Response:
     user = await authenticated(request)
     await prune_pending_logins(request.app)
     sessionmaker = request.app["sessionmaker"]
-    data = await request.json()
+    data = await json_object(request)
     login_id = str(data.get("login_id") or "").strip()
     password = str(data.get("password") or "").strip() or None
     key = login_payload_key(user.id, login_id)
@@ -742,7 +745,7 @@ async def api_login_qr_poll(request: web.Request) -> web.Response:
 
 async def api_login_qr_cancel(request: web.Request) -> web.Response:
     user = await authenticated(request)
-    data = await request.json()
+    data = await json_object(request)
     login_id = str(data.get("login_id") or "").strip()
     key = login_payload_key(user.id, login_id)
     pending = request.app["pending_logins"].get(key)
@@ -755,7 +758,7 @@ async def api_login_verify(request: web.Request) -> web.Response:
     user = await authenticated(request)
     await prune_pending_logins(request.app)
     sessionmaker = request.app["sessionmaker"]
-    data = await request.json()
+    data = await json_object(request)
     login_id = str(data.get("login_id") or "").strip()
     code = str(data.get("code") or "").strip()
     password = str(data.get("password") or "").strip() or None
@@ -845,7 +848,7 @@ async def api_login_verify(request: web.Request) -> web.Response:
 async def api_import_session(request: web.Request) -> web.Response:
     user = await authenticated(request)
     sessionmaker = request.app["sessionmaker"]
-    data = await request.json()
+    data = await json_object(request)
     phone = str(data.get("phone") or "").strip()
     session_str = str(data.get("session") or "").strip()
     if not phone or not session_str:
@@ -867,7 +870,7 @@ async def api_import_session(request: web.Request) -> web.Response:
 async def api_export_sessions(request: web.Request) -> web.Response:
     user = await authenticated(request)
     sessionmaker = request.app["sessionmaker"]
-    data = await request.json()
+    data = await json_object(request)
     mode = str(data.get("mode") or "selection").strip()
     async with sessionmaker() as session:
         if mode == "range":
@@ -960,20 +963,12 @@ async def api_account_delete(request: web.Request) -> web.Response:
     client_pool: ClientPool = request.app["client_pool"]
     account_id = int(request.match_info["account_id"])
 
-    await client_pool.begin_account_deletion(account_id)
     try:
-        async with sessionmaker() as session:
-            admin = await session.scalar(
-                select(Admin).where(Admin.telegram_user_id == user.id)
-            )
-            try:
-                result = await delete_account_records(session, account_id, admin)
-                await session.commit()
-            except Exception:
-                await session.rollback()
-                raise
-    finally:
-        await client_pool.end_account_deletion(account_id)
+        result = await delete_managed_account(sessionmaker, client_pool, account_id, user.id)
+    except AccountNotFound as exc:
+        raise web.HTTPNotFound(text=str(exc)) from exc
+    except AccountDeletionInProgress as exc:
+        raise web.HTTPConflict(text=str(exc)) from exc
 
     account_key_suffix = f":{account_id}"
     for store_name in ("pending_twofa", "pending_login_email"):
@@ -995,7 +990,7 @@ async def api_account_action(request: web.Request) -> web.Response:
     sessionmaker = request.app["sessionmaker"]
     client_pool: ClientPool = request.app["client_pool"]
     account_id = int(request.match_info["account_id"])
-    data = await request.json()
+    data = await json_object(request)
     action = data.get("action")
     async with sessionmaker() as session:
         admin = await session.scalar(select(Admin).where(Admin.telegram_user_id == user.id))
@@ -1067,7 +1062,7 @@ async def api_account_profile_update(request: web.Request) -> web.Response:
     sessionmaker = request.app["sessionmaker"]
     client_pool: ClientPool = request.app["client_pool"]
     account_id = int(request.match_info["account_id"])
-    data = await request.json()
+    data = await json_object(request)
     client = await client_pool.get_client(account_id)
     async with sessionmaker() as session:
         admin = await session.scalar(select(Admin).where(Admin.telegram_user_id == user.id))
@@ -1164,7 +1159,7 @@ async def api_account_privacy_update(request: web.Request) -> web.Response:
     sessionmaker = request.app["sessionmaker"]
     client_pool: ClientPool = request.app["client_pool"]
     account_id = int(request.match_info["account_id"])
-    data = await request.json()
+    data = await json_object(request)
     key_name = str(data.get("key") or "").strip()
     rule_name = str(data.get("rule") or "").strip()
     client = await client_pool.get_client(account_id)
@@ -1185,7 +1180,7 @@ async def api_account_twofa(request: web.Request) -> web.Response:
     sessionmaker = request.app["sessionmaker"]
     client_pool: ClientPool = request.app["client_pool"]
     account_id = int(request.match_info["account_id"])
-    data = await request.json()
+    data = await json_object(request)
     action = str(data.get("action") or "").strip()
     client = await client_pool.get_client(account_id)
     if action == "check":
@@ -1290,7 +1285,7 @@ async def api_account_login_email(request: web.Request) -> web.Response:
     client_pool: ClientPool = request.app["client_pool"]
     protector = client_pool.login_email_protector
     account_id = int(request.match_info["account_id"])
-    data = await request.json()
+    data = await json_object(request)
     action = str(data.get("action") or "").strip()
     pending = request.app["pending_login_email"]
     pending_key = account_flow_key(user.id, account_id)
@@ -1359,7 +1354,7 @@ async def api_account_login_email_window(request: web.Request) -> web.Response:
     user = await authenticated(request)
     sessionmaker = request.app["sessionmaker"]
     account_id = int(request.match_info["account_id"])
-    data = await request.json()
+    data = await json_object(request)
     try:
         hours = parse_login_email_window_hours(data.get("hours"))
     except ValueError as exc:
@@ -1450,7 +1445,7 @@ async def api_targets(request: web.Request) -> web.Response:
 async def api_targets_update(request: web.Request) -> web.Response:
     user = await authenticated(request)
     sessionmaker = request.app["sessionmaker"]
-    data = await request.json()
+    data = await json_object(request)
     action = data.get("action")
     async with sessionmaker() as session:
         admin = await session.scalar(select(Admin).where(Admin.telegram_user_id == user.id))
@@ -1516,7 +1511,7 @@ async def api_rates(request: web.Request) -> web.Response:
 async def api_rate_update(request: web.Request) -> web.Response:
     user = await authenticated(request)
     sessionmaker = request.app["sessionmaker"]
-    data = await request.json()
+    data = await json_object(request)
     scope = str(data.get("scope") or "batch").strip()
     try:
         max_actions, per_seconds, jitter_min, jitter_max = validate_rate_values(
@@ -1543,8 +1538,8 @@ async def api_rate_update(request: web.Request) -> web.Response:
 
 
 async def active_ids_from_range(session: AsyncSession, start_id: int, count: int) -> list[int]:
-    if start_id <= 0 or not 1 <= count <= 200:
-        raise web.HTTPBadRequest(text="start_id 必须为正整数，count 必须在 1 到 200 之间")
+    if not 1 <= start_id <= 2**31 - 1 or not 1 <= count <= 200:
+        raise web.HTTPBadRequest(text="起始账号 ID 超出有效范围，数量必须在 1 到 200 之间")
     rows = await session.scalars(
         select(TgAccount.id)
         .join(TgSession, TgSession.account_id == TgAccount.id)
@@ -1558,26 +1553,43 @@ async def active_ids_from_range(session: AsyncSession, start_id: int, count: int
 async def batch_accounts(session: AsyncSession, data: dict[str, Any]) -> list[int]:
     mode = data.get("account_mode")
     if mode == "range":
-        return await active_ids_from_range(session, int(data["start_id"]), int(data["count"]))
-    account_ids = [int(value) for value in data.get("account_ids", [])]
-    if not account_ids:
-        raise web.HTTPBadRequest(text="no accounts selected")
-    if len(account_ids) > 200 or any(account_id <= 0 for account_id in account_ids):
-        raise web.HTTPBadRequest(text="账号ID必须为正整数，一次最多选择 200 个账号")
-    return account_ids
+        return await active_ids_from_range(
+            session,
+            batch_integer(data.get("start_id"), "起始账号 ID"),
+            batch_integer(data.get("count"), "账号数量"),
+        )
+    selected = data.get("account_ids")
+    if not isinstance(selected, list) or not 1 <= len(selected) <= 200:
+        raise web.HTTPBadRequest(text="请选择 1 到 200 个账号")
+    return [batch_integer(value, "账号 ID") for value in selected]
+
+
+def batch_integer(value: object, label: str) -> int:
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 10:
+        value = int(value)
+    if type(value) is not int or not 1 <= value <= 2**31 - 1:
+        raise web.HTTPBadRequest(text=f"{label}必须是有效的正整数")
+    return value
 
 
 async def api_batch_run(request: web.Request) -> web.Response:
     user = await authenticated(request)
     sessionmaker = request.app["sessionmaker"]
     client_pool: ClientPool = request.app["client_pool"]
-    data = await request.json()
+    data = await json_object(request)
     job_type = str(data.get("type") or "").strip()
     target_ref = str(data.get("target") or "").strip()
     if job_type not in {"send", "subscribe", "react", "unreact", "view_post", "forward"}:
         raise web.HTTPBadRequest(text="unsupported batch type")
+    if job_type == "send" and not str(data.get("text") or "").strip():
+        raise web.HTTPBadRequest(text="消息内容不能为空")
+    if job_type in {"react", "unreact", "view_post", "forward"}:
+        batch_integer(data.get("message_id"), "消息 ID")
+    if job_type == "react" and not str(data.get("emoji") or "").strip():
+        raise web.HTTPBadRequest(text="请填写 Emoji")
     async with sessionmaker() as session:
-        account_ids = await batch_accounts(session, data)
+        account_ids = list(dict.fromkeys(await batch_accounts(session, data)))
+        await require_job_accounts(session, account_ids)
         if job_type == "forward":
             source = str(data.get("source") or "").strip()
             if not source:
@@ -1606,7 +1618,7 @@ async def api_batch_run(request: web.Request) -> web.Response:
         job_id = job.id
 
     gate = RateGate(rate)
-    ok = failed = 0
+    ok = failed = skipped = 0
     async with sessionmaker() as session:
         job = await session.get(Job, job_id)
         if job is None:
@@ -1618,13 +1630,16 @@ async def api_batch_run(request: web.Request) -> web.Response:
                     result = await run_batch_call(
                         client_pool, job_type, account_id, target_ref, data
                     )
-                    await add_job_item(session, job, account_id, target_ref, "ok", result=result)
-                    ok += 1
                 except Exception as exc:  # noqa: BLE001 - one account must not abort a batch
-                    await add_job_item(
-                        session, job, account_id, target_ref, "failed", error=str(exc)
-                    )
-                    failed += 1
+                    if await add_job_item(session, job, account_id, target_ref, "failed", error=str(exc)):
+                        failed += 1
+                    else:
+                        skipped += 1
+                else:
+                    if await add_job_item(session, job, account_id, target_ref, "ok", result=result):
+                        ok += 1
+                    else:
+                        skipped += 1
                 await session.commit()
             await finish_job(session, job, "finished_with_errors" if failed else "finished")
             await session.commit()
@@ -1635,9 +1650,10 @@ async def api_batch_run(request: web.Request) -> web.Response:
                 await finish_job(session, job, "failed", str(exc))
                 await session.commit()
             raise
-    return web.json_response(
-        {"ok": True, "job_id": job_id, "message": f"任务完成：成功 {ok}，失败 {failed}"}
-    )
+    summary = f"任务完成：成功 {ok}，失败 {failed}"
+    if skipped:
+        summary += f"，已删除账号 {skipped}"
+    return web.json_response({"ok": True, "job_id": job_id, "message": summary})
 
 
 async def run_batch_call(

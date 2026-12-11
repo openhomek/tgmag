@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import delete, select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.models import (
     AccountSecurity,
@@ -23,6 +22,16 @@ from app.db.models import (
 )
 from app.services.audit import audit
 from app.services.pagination import ACCOUNT_CAPACITY_LOCK_ID
+
+if TYPE_CHECKING:
+    from app.tg.client_pool import ClientPool
+
+class AccountNotFound(ValueError):
+    pass
+
+
+class AccountDeletionInProgress(ValueError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -69,6 +78,23 @@ def _without_account_reference(value: Any, account_id: int, key: str | None = No
     return value
 
 
+async def delete_managed_account(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    client_pool: ClientPool,
+    account_id: int,
+    admin_user_id: int,
+) -> AccountDeletionResult:
+    if not 1 <= account_id <= 2**31 - 1:
+        raise AccountNotFound("账号不存在或已被删除")
+    await client_pool.begin_account_deletion(account_id)
+    try:
+        async with sessionmaker.begin() as session:
+            admin = await session.scalar(select(Admin).where(Admin.telegram_user_id == admin_user_id))
+            return await delete_account_records(session, account_id, admin)
+    finally:
+        await client_pool.end_account_deletion(account_id)
+
+
 async def delete_account_records(
     session: AsyncSession,
     account_id: int,
@@ -78,33 +104,30 @@ async def delete_account_records(
     await session.execute(text(f"SELECT pg_advisory_xact_lock({ACCOUNT_CAPACITY_LOCK_ID})"))
     account = await session.get(TgAccount, account_id, with_for_update=True)
     if account is None:
-        raise ValueError("账号不存在或已被删除")
+        raise AccountNotFound("账号不存在或已被删除")
     phone_masked = account.phone_masked
 
-    jobs = list(
-        (
-            await session.scalars(
-                select(Job)
-                .join(JobItem, JobItem.job_id == Job.id)
-                .where(JobItem.account_id == account_id)
-                .distinct()
-            )
-        ).all()
-    )
-    for job in jobs:
-        original = deepcopy(job.params_json or {})
-        cleaned = _without_account_reference(original, account_id)
-        if cleaned != original:
-            job.params_json = cleaned
+    # A batch may be queued or interrupted with account references only in
+    # its JSON payload. Read each job directly so JSON never participates in DISTINCT.
+    jobs = await session.stream_scalars(select(Job).execution_options(yield_per=500))
+    try:
+        async for job in jobs:
+            cleaned = _without_account_reference(job.params_json, account_id)
+            if cleaned != job.params_json:
+                job.params_json = cleaned
+    finally:
+        await jobs.close()
 
-    audit_rows = list((await session.scalars(select(AuditLog))).all())
-    for row in audit_rows:
-        if row.entity_type == "account" and row.entity_id == str(account_id):
-            continue
-        original = deepcopy(row.payload_json)
-        cleaned = _without_account_reference(original, account_id)
-        if cleaned != original:
-            row.payload_json = cleaned
+    audit_rows = await session.stream_scalars(select(AuditLog).execution_options(yield_per=500))
+    try:
+        async for row in audit_rows:
+            if row.entity_type == "account" and row.entity_id == str(account_id):
+                continue
+            cleaned = _without_account_reference(row.payload_json, account_id)
+            if cleaned != row.payload_json:
+                row.payload_json = cleaned
+    finally:
+        await audit_rows.close()
 
     deleted_rows = 0
     for statement in account_owned_delete_statements(account_id):
