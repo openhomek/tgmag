@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from telethon.errors import FloodWaitError
+from telethon.errors import BadRequestError, FloodWaitError
 
 from app.config import settings
 from app.services import login_email_protection
@@ -68,6 +68,19 @@ def test_login_email_calls_never_silently_sleep_on_flood_wait() -> None:
     client.reset_mock()
     asyncio.run(account_ops.confirm_login_email(client, "123456"))
     assert client.await_args.kwargs["flood_sleep_threshold"] == 0
+
+
+@pytest.mark.parametrize("message", ["EMAIL_NOT_SETUP", "EMAIL_NOT_ALLOWED"])
+def test_login_email_rpc_preserves_setup_requirement_and_domain_rejection(message) -> None:
+    rpc_error = BadRequestError(None, message, 400)
+    client = AsyncMock(side_effect=rpc_error)
+    expected = account_ops.LoginEmailSetupRequired if message == "EMAIL_NOT_SETUP" else BadRequestError
+
+    with pytest.raises(expected) as captured:
+        asyncio.run(account_ops.send_login_email_code(client, "alias@mail.example.com"))
+
+    assert captured.value.__cause__ is rpc_error or captured.value is rpc_error
+    client.assert_awaited_once()
 
 
 def test_login_code_alert_matches_supported_777000_wording() -> None:
@@ -529,7 +542,9 @@ def test_resumed_email_wait_does_not_request_another_code(monkeypatch) -> None:
     protector._set_event_status = AsyncMock()
     protector._notify = AsyncMock()
     send_code = AsyncMock()
+    check_account = AsyncMock()
     monkeypatch.setattr(login_email_protection.account_ops, "send_login_email_code", send_code)
+    monkeypatch.setattr(login_email_protection.account_ops, "get_2fa_info", check_account)
     monkeypatch.setattr(settings, "login_email_poll_timeout_seconds", 300)
 
     asyncio.run(
@@ -545,6 +560,7 @@ def test_resumed_email_wait_does_not_request_another_code(monkeypatch) -> None:
     )
 
     send_code.assert_not_awaited()
+    check_account.assert_not_awaited()
     protector.reader.wait_for_code.assert_awaited_once_with(
         "alias@mail.example.com", requested_at, 240
     )
@@ -570,6 +586,10 @@ def test_email_timeout_sends_one_code_request_and_never_auto_retries(monkeypatch
 
     send_code = AsyncMock(side_effect=send_and_deliver)
     monkeypatch.setattr(login_email_protection.account_ops, "send_login_email_code", send_code)
+    monkeypatch.setattr(
+        account_ops, "get_2fa_info",
+        AsyncMock(return_value={"login_email_pattern": "m***@example.com"}),
+    )
     monkeypatch.setattr(settings, "login_email_poll_timeout_seconds", 300)
 
     asyncio.run(
@@ -587,6 +607,52 @@ def test_email_timeout_sends_one_code_request_and_never_auto_retries(monkeypatch
     assert protector.reader.wait_for_code.await_args.args[1] <= delivery_times[0]
     assert protector._set_event_status.await_count == 2
     assert "5 分钟内未收到" in protector._notify.await_args.args[0]
+
+
+def test_automatic_change_rechecks_after_initial_setup(monkeypatch) -> None:
+    session = AsyncMock()
+    session.__aenter__.return_value = session
+    events = {event_id: SimpleNamespace(status="requesting", error=None) for event_id in (91, 92)}
+    security = SimpleNamespace(login_email_encrypted=None)
+
+    async def get_row(model, key):
+        return security if model is login_email_protection.AccountSecurity else events[key]
+
+    session.get.side_effect = get_row
+    reader = SimpleNamespace(wait_for_code=AsyncMock(return_value="123456"))
+    protector = LoginEmailProtector(lambda: session, SimpleNamespace(), reader=reader)
+    protector._window_summary = AsyncMock(return_value="summary")
+    protector._notify = AsyncMock()
+    email = "alias@mail.example.com"
+    check_account = AsyncMock(side_effect=[
+        {"login_email_pattern": None, "email_unconfirmed_pattern": "r***@example.com"},
+        {"login_email_pattern": "o***@example.com"},
+    ])
+    send_code = AsyncMock(return_value={"length": 6})
+    confirm_code = AsyncMock(return_value=SimpleNamespace(email=email))
+    monkeypatch.setattr(account_ops, "get_2fa_info", check_account)
+    monkeypatch.setattr(account_ops, "send_login_email_code", send_code)
+    monkeypatch.setattr(account_ops, "confirm_login_email", confirm_code)
+    client = object()
+
+    async def exercise():
+        await protector._execute_change(91, 4, email, "mail.example.com", client)
+        assert events[91].status == "setup_required"
+        assert "首次设置" in events[91].error
+        assert protector._notify.await_args.kwargs == {}
+        send_code.assert_not_awaited()
+        reader.wait_for_code.assert_not_awaited()
+        confirm_code.assert_not_awaited()
+
+        await protector._execute_change(92, 4, email, "mail.example.com", client)
+        assert events[92].status == "succeeded"
+        assert login_email_protection.decrypt_text(security.login_email_encrypted) == email
+        send_code.assert_awaited_once_with(client, email)
+        reader.wait_for_code.assert_awaited_once()
+        confirm_code.assert_awaited_once_with(client, "123456")
+
+    asyncio.run(exercise())
+    assert check_account.await_count == 2
 
 
 def test_resume_waiting_email_uses_remaining_time(monkeypatch) -> None:
