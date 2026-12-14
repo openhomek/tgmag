@@ -11,7 +11,7 @@ from cryptography.fernet import InvalidToken
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from telethon import TelegramClient, functions, types
-from telethon.errors import SessionPasswordNeededError
+from telethon.errors import BadRequestError, SessionPasswordNeededError
 from telethon.sessions import StringSession
 from telethon.tl.custom.qrlogin import QRLogin
 
@@ -28,6 +28,15 @@ from app.services.crypto import decrypt_text, encrypt_text, mask_phone
 from app.services.pagination import ACCOUNT_CAPACITY_LOCK_ID, require_account_capacity
 
 logger = logging.getLogger(__name__)
+
+
+class LoginEmailSetupRequired(ValueError):
+    def __init__(self) -> None:
+        super().__init__(
+            "Telegram 尚未设置并验证登录邮箱。请在 Telegram 登录流程提示时完成首次设置。"
+            "验证完成后，新的登录提醒会继续触发自动换绑。"
+        )
+
 
 STATUS_NORMAL = "normal"
 STATUS_LIMITED = "limited"
@@ -265,8 +274,12 @@ async def check_2fa(client: TelegramClient) -> bool:
     return bool(password.has_password)
 
 
-async def get_2fa_info(client: TelegramClient) -> dict[str, str | bool | None]:
-    password = await client(functions.account.GetPasswordRequest())
+async def get_2fa_info(
+    client: TelegramClient, *, flood_sleep_threshold: int | None = None
+) -> dict[str, str | bool | None]:
+    password = await client(
+        functions.account.GetPasswordRequest(), flood_sleep_threshold=flood_sleep_threshold
+    )
     login_email_pattern = getattr(password, "login_email_pattern", None)
     email_unconfirmed_pattern = getattr(password, "email_unconfirmed_pattern", None)
     return {
@@ -296,13 +309,18 @@ async def edit_2fa(
 
 
 async def send_login_email_code(client: TelegramClient, email: str) -> dict[str, str | int]:
-    sent = await client(
-        functions.account.SendVerifyEmailCodeRequest(
-            purpose=types.EmailVerifyPurposeLoginChange(),
-            email=email,
-        ),
-        flood_sleep_threshold=0,
-    )
+    try:
+        sent = await client(
+            functions.account.SendVerifyEmailCodeRequest(
+                purpose=types.EmailVerifyPurposeLoginChange(),
+                email=email,
+            ),
+            flood_sleep_threshold=0,
+        )
+    except BadRequestError as exc:
+        if exc.message == "EMAIL_NOT_SETUP":
+            raise LoginEmailSetupRequired() from exc
+        raise
     return {"email_pattern": sent.email_pattern, "length": sent.length}
 
 

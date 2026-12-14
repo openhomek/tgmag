@@ -1044,8 +1044,12 @@ class LoginEmailProtector:
         wait_timeout_seconds: float | None = None,
     ) -> None:
         summary = await self._window_summary(event_id)
+        waiting_for_delivery = False
         try:
             if requested_at is None:
+                info = await account_ops.get_2fa_info(client, flood_sleep_threshold=0)
+                if not info.get("login_email_pattern"):
+                    raise account_ops.LoginEmailSetupRequired()
                 requested_at = datetime.now(UTC)
                 await account_ops.send_login_email_code(client, target_email)
                 logger.info(
@@ -1058,12 +1062,14 @@ class LoginEmailProtector:
                     "waiting_email",
                     email_requested_at=requested_at,
                 )
+            waiting_for_delivery = True
             async with self._gmail_slots:
                 code = await self.reader.wait_for_code(
                     target_email,
                     requested_at,
                     wait_timeout_seconds,
                 )
+            waiting_for_delivery = False
             result = await account_ops.confirm_login_email(client, code)
             confirmed_email = str(getattr(result, "email", "") or "")
             if confirmed_email and confirmed_email.lower() != target_email.lower():
@@ -1088,6 +1094,14 @@ class LoginEmailProtector:
                 f"新登录邮箱：{target_email}\n"
                 f"完成时间：{confirmed_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}"
             )
+        except account_ops.LoginEmailSetupRequired as exc:
+            logger.info("Automatic login email change requires initial setup for account %s", account_id)
+            await self._set_event_status(event_id, "setup_required", error=str(exc))
+            await self._notify(
+                "登录邮箱保护：等待首次设置\n"
+                f"账号：#{account_id}\n"
+                f"{exc}"
+            )
         except asyncio.CancelledError:
             async with self.sessionmaker() as session:
                 event = await session.get(LoginEmailProtectionEvent, event_id)
@@ -1101,7 +1115,10 @@ class LoginEmailProtector:
             raise
         except Exception as exc:
             logger.exception("Login email protection failed for account %s", account_id)
-            reason = self._friendly_failure_reason(exc)
+            if isinstance(exc, TimeoutError) and not waiting_for_delivery:
+                reason = "与 Telegram 通信超时，换绑未确认完成，请核对账号邮箱状态后再操作。"
+            else:
+                reason = self._friendly_failure_reason(exc)
             await self._set_event_status(event_id, "failed", error=reason)
             await self._notify(
                 "登录邮箱保护汇总：换绑失败\n"

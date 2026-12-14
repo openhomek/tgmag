@@ -500,6 +500,7 @@ def login_email_events_panel(
         "waiting_window": "🕗 聚合中",
         "requesting": "🔄 请求中",
         "waiting_email": "📨 等待邮件",
+        "setup_required": "📧 待首次设置",
         "interrupted": "⚠️ 已中断",
     }
     rows = [
