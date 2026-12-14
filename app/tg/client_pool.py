@@ -423,7 +423,7 @@ class ClientPool:
             return (
                 "⚡ 已触发即时登录邮箱保护\n"
                 f"当前累计：{notice.alert_count} 次\n"
-                "系统正在立即换绑登录邮箱并等待验证邮件。"
+                "系统正在检查登录邮箱状态并处理换绑。"
             )
         if not notice.starts_new_window and deadline <= datetime.now(UTC):
             return (
